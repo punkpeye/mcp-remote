@@ -651,6 +651,15 @@ export function mcpProxy({
    */
   const pendingRequests = new Map<string | number, Message>()
 
+  /**
+   * How each modern request in flight can be cancelled, keyed by the client's id.
+   *
+   * On a 2026-07-28 server a request is cancelled by closing the stream its answer travels on, not
+   * by a `notifications/cancelled`, which over Streamable HTTP the server neither needs nor expects.
+   * Aborting the request's POST is what closes that stream.
+   */
+  const modernRequestAborts = new Map<string | number, AbortController>()
+
   const messageTransformer = createMessageTransformer({
     transformRequestFunction: (request: Message) => {
       // Block tools/call for ignored tools
@@ -790,6 +799,9 @@ export function mcpProxy({
 
   transportToServer.onmessage = (_message) => {
     const incomingId = (_message as any).id
+
+    // Answered, so there is no stream left to close if the client cancels it now
+    if ((_message as any).method === undefined && incomingId !== undefined) modernRequestAborts.delete(incomingId)
 
     // Answers to the requests this proxy made on its own account are ours to consume: the keep-alive
     // pings, the era probe, the subscription, each leg of a multi-round-trip retry, and the
@@ -1579,6 +1591,18 @@ export function mcpProxy({
     }
 
     if (era?.era === 'modern' && message.method) {
+      // An ordinary request is cancelled the way the modern era defines it: by closing the stream its
+      // answer would arrive on. Forwarded instead, the notification would leave the server working.
+      if (message.method === 'notifications/cancelled' && modernRequestAborts.has(message.params?.requestId)) {
+        const cancelledId = message.params.requestId
+        const abort = modernRequestAborts.get(cancelledId)!
+        modernRequestAborts.delete(cancelledId)
+        modernOriginals.delete(cancelledId)
+        debugLog('Cancelling a request by closing its response stream', { id: cancelledId })
+        abort.abort()
+        return
+      }
+
       // A cancellation names the id the client knows; the server is working under the id this proxy
       // minted for the retry leg, so the notification has to be re-addressed or it cancels nothing
       if (message.method === 'notifications/cancelled' && liveExchanges.has(message.params?.requestId)) {
@@ -1716,15 +1740,34 @@ export function mcpProxy({
       modernOriginals.set(message.id!, message)
     }
 
+    // Closing this request's stream is how a modern server learns that the client cancelled it
+    const abort =
+      era?.era === 'modern' && awaitsAnswer && transportToServer.hasPerRequestStream === true ? new AbortController() : undefined
+    if (abort) modernRequestAborts.set(message.id!, abort)
+    const forgetAbort = () => {
+      if (abort && modernRequestAborts.get(message.id!) === abort) modernRequestAborts.delete(message.id!)
+    }
+
     // The answer travels on the stream this request's POST opens. If that stream ends without it,
     // closed by the server or cut off with nothing to resume from, nothing else will answer it
-    const sendOptions = awaitsAnswer ? { onRequestStreamEnd: () => failUnansweredRequest(message) } : undefined
+    const sendOptions = awaitsAnswer
+      ? {
+          onRequestStreamEnd: () => {
+            forgetAbort()
+            failUnansweredRequest(message)
+          },
+          requestSignal: abort?.signal,
+        }
+      : undefined
 
     try {
       await transportToServer.send(outgoing, sendOptions)
       if (message.method === 'initialize') scheduleInitializeTimeout(message)
       return
     } catch (error) {
+      forgetAbort()
+      // Aborted because the client cancelled it: nothing failed, and nobody is owed an answer
+      if (abort?.signal.aborted) return
       if (awaitsAnswer) {
         pendingRequests.delete(message.id!)
         // Left behind, a later stray frame for this id would find a request the client has already

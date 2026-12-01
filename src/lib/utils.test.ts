@@ -3799,6 +3799,30 @@ describe('Feature: Bridging the modern surfaces a 2025-era client has never hear
     expect(serverSent.find((message) => message.method === 'notifications/cancelled').params.requestId).toBe(retryId)
   })
 
+  it('Scenario: Cancelling an ordinary request closes its response stream rather than posting the notification', async () => {
+    // Over Streamable HTTP the modern era cancels by closing the stream; a posted notification is not expected
+    const clientSent: any[] = []
+    const serverSent: any[] = []
+    const transportToClient = clientTransport(clientSent)
+    const transportToServer = serverTransport(serverSent, (message: any) =>
+      message.method === 'server/discover' ? { jsonrpc: '2.0', id: message.id, result: discoverResult({ tools: {} }) } : undefined,
+    )
+    transportToServer.hasPerRequestStream = true
+    mcpProxy({ transportToClient, transportToServer, ignoredTools: [], protocolMode: 'auto' })
+
+    transportToClient.onmessage?.(INITIALIZE as any)
+    await vi.waitFor(() => expect(clientSent).toHaveLength(1))
+    transportToClient.onmessage?.({ jsonrpc: '2.0', method: 'tools/call', id: 'call-1', params: { name: 'slow' } } as any)
+    await vi.waitFor(() => expect(serverSent.filter((message) => message.method === 'tools/call')).toHaveLength(1))
+    const [, options] = transportToServer.send.mock.calls.find(([message]: any[]) => message.method === 'tools/call')
+    expect(options.requestSignal.aborted).toBe(false)
+
+    transportToClient.onmessage?.({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'call-1' } } as any)
+
+    await vi.waitFor(() => expect(options.requestSignal.aborted).toBe(true))
+    expect(serverSent.filter((message) => message.method === 'notifications/cancelled')).toHaveLength(0)
+  })
+
   it('Scenario: Every later resource subscription is honoured, not just the first', async () => {
     // The hook that reopens the stream used to be handed to the idle wait, which overwrote it and
     // never gave it back - so a second subscribe went nowhere
