@@ -205,6 +205,24 @@ const REFUSING_ERRORS: ReadonlySet<string> = new Set([
   OAuthErrorCode.UnauthorizedClient,
 ])
 
+/**
+ * Refresh error codes the SDK already handles on its own (by discarding credentials, retrying with
+ * a DPoP nonce, or falling back to sign-in) or that describe a transient condition rather than a
+ * refusal of the refresh grant itself. Any other 4xx OAuth error on a `refresh_token` grant is
+ * rethrown by `auth()` as fatal, stranding the user on stale tokens until they delete them by hand
+ * (issue #396).
+ */
+const PASS_THROUGH_REFRESH_ERRORS: ReadonlySet<string> = new Set([
+  OAuthErrorCode.InvalidGrant,
+  OAuthErrorCode.InvalidClient,
+  OAuthErrorCode.UnauthorizedClient,
+  OAuthErrorCode.InvalidDpopProof,
+  OAuthErrorCode.UseDpopNonce,
+  OAuthErrorCode.ServerError,
+  OAuthErrorCode.TemporarilyUnavailable,
+  OAuthErrorCode.TooManyRequests,
+])
+
 /** How many refused credentials an instance remembers. A handful are refused in a whole run. */
 const REFUSALS_REMEMBERED = 16
 
@@ -343,6 +361,31 @@ async function refusedAsInvalidRequestOrScope(response: Response): Promise<boole
   } catch {
     return false
   }
+}
+
+/**
+ * Whether a token endpoint response is a 4xx OAuth refusal of a `refresh_token` grant that the
+ * SDK's `auth()` would otherwise treat as fatal instead of falling back to a new sign-in.
+ */
+function isFatalRefreshRefusal(status: number, error: string): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429 && !PASS_THROUGH_REFRESH_ERRORS.has(error)
+}
+
+/**
+ * Translates a 4xx OAuth refresh refusal the SDK would rethrow as fatal into `invalid_grant`,
+ * preserving the server's original error code and description so the cause stays visible while the
+ * SDK discards the refused token and falls back to a fresh authorization request (issue #396).
+ */
+function reauthResponseForRefusedRefresh(error: string, description: string | undefined, errorUri: string | undefined): Response {
+  const detail = description && description !== error ? `${error}: ${description}` : error
+  return new Response(
+    JSON.stringify({
+      error: OAuthErrorCode.InvalidGrant,
+      error_description: detail,
+      ...(errorUri ? { error_uri: errorUri } : {}),
+    }),
+    { status: 400, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } },
+  )
 }
 
 /**
@@ -1444,8 +1487,7 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
 
       const redeemed = stored?.refresh_token ?? requested
       const response = await send(redeemed)
-      await this.recordRedemption(redeemed, response, stored)
-      return response
+      return await this.recordRedemption(redeemed, response, stored)
     } finally {
       if (lease !== UNCOORDINATED) await releaseConfigLease(this.serverUrlHash, REFRESH_LEASE_FILE, lease)
     }
@@ -1503,21 +1545,42 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
    * is gone, when the next instance in line would already have redeemed the old refresh token
    * again. A save that fails here is left to the SDK's: failing the response for it would turn a
    * refresh that worked into a sign-in.
+   *
+   * A 4xx OAuth refusal the SDK's `auth()` does not recover from (anything beyond `invalid_grant`,
+   * `invalid_client`, `unauthorized_client`, `invalid_dpop_proof`, or `server_error`) is translated
+   * to `invalid_grant` with the original error code and description intact, so the SDK discards the
+   * refused token and falls back to a fresh authorization request instead of exiting fatally.
    */
-  private async recordRedemption(redeemed: string, response: Response, stored: OAuthTokensWithExpiresAt | undefined): Promise<void> {
+  private async recordRedemption(redeemed: string, response: Response, stored: OAuthTokensWithExpiresAt | undefined): Promise<Response> {
     const body: unknown = await response
       .clone()
       .json()
       .catch(() => undefined)
 
     if (!response.ok) {
-      const error = (body as { error?: unknown } | undefined)?.error
-      if (typeof error === 'string' && REFUSING_ERRORS.has(error)) this.rememberRefusal(this.refusedRefreshTokens, redeemed)
-      return
+      const errorBody = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : undefined
+      const error = typeof errorBody?.error === 'string' && errorBody.error.length > 0 ? errorBody.error : undefined
+      if (error && REFUSING_ERRORS.has(error)) {
+        this.rememberRefusal(this.refusedRefreshTokens, redeemed)
+      } else if (error && isFatalRefreshRefusal(response.status, error)) {
+        this.rememberRefusal(this.refusedRefreshTokens, redeemed)
+        const description = typeof errorBody?.error_description === 'string' ? errorBody.error_description : undefined
+        const errorUri = typeof errorBody?.error_uri === 'string' ? errorBody.error_uri : undefined
+        const detail = description && description !== error ? `${error}: ${description}` : error
+        log(`The authorization server refused the token refresh (${detail}); signing in again`)
+        debugLog('Falling back to a new authorization request after a refused refresh', {
+          status: response.status,
+          error,
+          error_description: description,
+        })
+        await response.body?.cancel()
+        return reauthResponseForRefusedRefresh(error, description, errorUri)
+      }
+      return response
     }
 
     const issued = OAuthTokensSchema.safeParse(body)
-    if (!issued.success) return
+    if (!issued.success) return response
     try {
       await writeJsonFile(
         this.serverUrlHash,
@@ -1528,6 +1591,7 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
     } catch (error) {
       debugLog('Could not save the refreshed token before releasing the lease', error)
     }
+    return response
   }
 
   /** Notes the bearer credential a 401 answered, so that token counts as refused. */

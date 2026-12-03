@@ -35,6 +35,8 @@ class RotatingServer {
   revoked = new Set<string>()
   /** Refresh tokens the authorization server refuses although they are the latest. */
   dead = new Set<string>()
+  /** Error payload returned when a refresh token is refused. */
+  refusalError: Record<string, string> = { error: 'invalid_grant', error_description: 'The refresh token is no longer valid' }
   redeemed: string[] = []
   refused: string[] = []
   /** Runs when a refresh token is presented, before the token endpoint answers. */
@@ -67,7 +69,7 @@ class RotatingServer {
       await this.onRedeem?.(presented)
       if (presented !== this.refreshToken || this.dead.has(presented)) {
         this.refused.push(presented)
-        return json(400, { error: 'invalid_grant', error_description: 'The refresh token is no longer valid' })
+        return json(400, this.refusalError)
       }
       return json(200, this.rotate())
     }
@@ -187,5 +189,37 @@ describe('Feature: Instances sharing a store redeem a refresh token once between
     expect(server.refused).toEqual(['rt-1'])
     expect(signIn).toHaveBeenCalledTimes(1)
     await expect(readFile(getConfigFilePath(serverUrlHash, 'tokens.json'))).rejects.toThrow(/ENOENT/)
+  })
+
+  it('Scenario: A refresh refused with invalid_request or unknown_error discards the token and signs in instead of failing fatally (issue #396)', async () => {
+    server.revoked.add('at-1')
+    server.dead.add('rt-1')
+    server.refusalError = { error: 'unknown_error', error_description: 'retry your request' }
+    const { connect, signIn } = instance()
+
+    // Falls back to a browser sign-in (UnauthorizedError) rather than crashing with OAuthError
+    await expect(connect()).rejects.toThrow(/Unauthorized/)
+
+    expect(server.refused).toEqual(['rt-1'])
+    expect(signIn).toHaveBeenCalledTimes(1)
+    await expect(readFile(getConfigFilePath(serverUrlHash, 'tokens.json'))).rejects.toThrow(/ENOENT/)
+  })
+
+  it("Scenario: A non-invalid_grant refusal that lost the race to an instance outside the lease still keeps that instance's token", async () => {
+    server.revoked.add('at-1')
+    server.refusalError = { error: 'unknown_error', error_description: 'retry your request' }
+    server.onRedeem = async (presented) => {
+      server.onRedeem = undefined
+      const rotated = server.rotate()
+      await writeJsonFile(serverUrlHash, 'tokens.json', { ...rotated, expires_at: Date.now() + 3_600_000, issuer })
+      expect(presented).toBe('rt-1')
+    }
+    const { connect, signIn } = instance()
+
+    await connect()
+
+    expect(server.refused).toEqual(['rt-1'])
+    expect(signIn).not.toHaveBeenCalled()
+    expect(await stored()).toMatchObject({ access_token: 'at-2', refresh_token: 'rt-2' })
   })
 })
