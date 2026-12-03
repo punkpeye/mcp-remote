@@ -1019,6 +1019,25 @@ describe('NodeOAuthClientProvider - OAuth Scope Handling', () => {
 
       expect(await discards(stored())).toBe(false)
     })
+
+    it('Scenario: A token whose refresh was refused with invalid_request or unknown_error is discarded while a sibling token survives', async () => {
+      mockReadJsonFile.mockResolvedValue(stored())
+      const fetchFn = provider.coordinateTokenRequests(async () => json(400, { error: 'unknown_error', error_description: 'retry' }))
+
+      await fetchFn('https://auth.example.com/token', refreshGrant('rt-1'))
+
+      expect(await discards(stored())).toBe(true)
+      expect(await discards(stored({ access_token: 'at-2', refresh_token: 'rt-2' }))).toBe(false)
+    })
+
+    it('Scenario: Rate-limiting a refresh says nothing about the refresh token', async () => {
+      mockReadJsonFile.mockResolvedValue(stored())
+      const fetchFn = provider.coordinateTokenRequests(async () => json(429, { error: 'too_many_requests' }))
+
+      await fetchFn('https://auth.example.com/token', refreshGrant('rt-1'))
+
+      expect(await discards(stored())).toBe(false)
+    })
   })
 
   // Regression tests for https://github.com/geelen/mcp-remote/issues/235:
@@ -2363,6 +2382,59 @@ describe('NodeOAuthClientProvider - scope on refresh_token grants (Entra AADSTS9
 
       expect(response.status).toBe(400)
       expect(endpoint).toHaveBeenCalledTimes(1)
+    })
+
+    it('Scenario: a 4xx refresh refusal the SDK would treat as fatal is translated to invalid_grant with the original cause (issue #396)', async () => {
+      const provider = new NodeOAuthClientProvider({
+        ...options,
+        protectedResourceMetadata: { resource: 'https://example.com', scopes_supported: [] } as any,
+      })
+      const endpoint = vi.fn(async () =>
+        json(400, {
+          error: 'invalid_request',
+          error_description: 'scope parameter not supported',
+          error_uri: 'https://as.example.com/docs/errors',
+        }),
+      )
+
+      const response = await provider.coordinateTokenRequests(endpoint as any)(tokenEndpoint, await sdkRefresh(provider))
+
+      expect(response.status).toBe(400)
+      await expect(response.json()).resolves.toEqual({
+        error: 'invalid_grant',
+        error_description: 'invalid_request: scope parameter not supported',
+        error_uri: 'https://as.example.com/docs/errors',
+      })
+    })
+
+    it('Scenario: invalid_client and unauthorized_client pass through untouched so the SDK also clears client credentials', async () => {
+      for (const error of ['invalid_client', 'unauthorized_client']) {
+        const provider = new NodeOAuthClientProvider(options)
+        const endpoint = vi.fn(async () => json(400, { error, error_description: 'client rejected' }))
+
+        const response = await provider.coordinateTokenRequests(endpoint as any)(tokenEndpoint, await sdkRefresh(provider))
+
+        expect(response.status).toBe(400)
+        await expect(response.json()).resolves.toEqual({ error, error_description: 'client rejected' })
+      }
+    })
+
+    it('Scenario: transient refresh errors (429, 5xx, temporarily_unavailable) pass through untouched', async () => {
+      const cases = [
+        { status: 429, body: { error: 'too_many_requests', error_description: 'slow down' } },
+        { status: 400, body: { error: 'temporarily_unavailable', error_description: 'try later' } },
+        { status: 503, body: { error: 'temporarily_unavailable', error_description: 'maintenance' } },
+        { status: 500, body: { error: 'server_error', error_description: 'boom' } },
+      ]
+      for (const { status, body } of cases) {
+        const provider = new NodeOAuthClientProvider(options)
+        const endpoint = vi.fn(async () => json(status, body))
+
+        const response = await provider.coordinateTokenRequests(endpoint as any)(tokenEndpoint, await sdkRefresh(provider))
+
+        expect(response.status).toBe(status)
+        await expect(response.json()).resolves.toEqual(body)
+      }
     })
   })
 })

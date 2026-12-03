@@ -35,6 +35,11 @@ const json = (status: number, body: unknown) =>
 class FakeOAuthServer {
   /** Access tokens the MCP server accepts. Ending the sessions empties it. */
   validAccessTokens = new Set(['at-1'])
+  /** OAuth error returned when a refresh_token grant is attempted. */
+  refreshError: { status: number; body: Record<string, string> } = {
+    status: 400,
+    body: { error: 'invalid_grant', error_description: 'the sign-in was ended' },
+  }
   codes = new Map<string, { challenge: string | null }>()
   issued = 1
   /** What the equivalent of a user's browser saw when it landed on the callback. */
@@ -74,8 +79,7 @@ class FakeOAuthServer {
       const body = new URLSearchParams(await request.text())
       const grant = body.get('grant_type')
       if (grant === 'refresh_token') {
-        // The sign-in was revoked, so nothing on disk can be renewed
-        return json(400, { error: 'invalid_grant', error_description: 'the sign-in was ended' })
+        return json(this.refreshError.status, this.refreshError.body)
       }
       if (grant === 'authorization_code') {
         const record = this.codes.get(body.get('code') ?? '')
@@ -226,6 +230,25 @@ describe('Feature: A 401 on a mid-session request', () => {
     )
 
     // And the browser's trip to the callback was served, not refused
+    expect(server.browserResult).toEqual({ callbackStatus: 200 })
+  })
+
+  it('Scenario: a refresh refused as invalid_request falls back to a fresh sign-in instead of failing (issue #396)', async () => {
+    // Given an authorization server that refuses the refresh with invalid_request even without scope
+    server.endSessions()
+    server.refreshError = {
+      status: 400,
+      body: { error: 'invalid_request', error_description: 'refresh grant not accepted' },
+    }
+
+    // When the client sends a request
+    clientTransport.onmessage!({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'echo', arguments: {} } } as never)
+
+    // Then the refused refresh triggers a fresh browser sign-in and the request succeeds
+    await vi.waitFor(() => expect(sendToClient).toHaveBeenCalled(), { timeout: 5000 })
+    expect(sendToClient).toHaveBeenCalledWith(
+      expect.objectContaining({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'ok' }] } }),
+    )
     expect(server.browserResult).toEqual({ callbackStatus: 200 })
   })
 })
