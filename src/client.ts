@@ -11,6 +11,7 @@
 
 import { EventEmitter } from 'events'
 import { Client, createFetchWithInit } from '@modelcontextprotocol/client'
+import type { Transport } from '@modelcontextprotocol/client'
 import { NodeOAuthClientProvider } from './lib/node-oauth-client-provider'
 import {
   parseCommandLineArgs,
@@ -22,6 +23,7 @@ import {
   fetchWithMcpHeaders,
   TransportStrategy,
   discoverOAuthServerInfo,
+  headersWithHeaderCommand,
 } from './lib/utils'
 import { StaticOAuthClientInformationFull, StaticOAuthClientMetadata } from './lib/types'
 import { createLazyAuthCoordinator, hasUsableTokens, serverIssuesAuthChallenge } from './lib/coordination'
@@ -54,7 +56,12 @@ async function runClient(
   serverUrlHash: string,
   authSuccessUrl?: string,
   bindHost?: string,
+  noOAuth = false,
 ) {
+  if (noOAuth) {
+    return runClientWithoutOAuth(serverUrl, headers, transportStrategy)
+  }
+
   // Set up event emitter for auth flow
   const events = new EventEmitter()
 
@@ -164,7 +171,11 @@ async function runClient(
   // issued its own PKCE challenge - which is what produced one registration and one tab per
   // instance. Skipped when tokens are already on disk, so a warm start still binds nothing - and
   // skipped entirely under the device grant, which has no callback port to contend over.
-  if (!useDeviceCode && !(await hasUsableTokens(serverUrlHash)) && (await serverIssuesAuthChallenge(serverUrl, headers))) {
+  if (
+    !useDeviceCode &&
+    !(await hasUsableTokens(serverUrlHash)) &&
+    (await serverIssuesAuthChallenge(serverUrl, headersWithHeaderCommand(headers)))
+  ) {
     await authInitializer()
   }
 
@@ -172,53 +183,68 @@ async function runClient(
     // Connect to remote server with lazy authentication
     const transport = await connectToRemoteServer(client, serverUrl, authProvider, headers, authInitializer, transportStrategy)
 
-    // Log what arrives without displacing the dispatcher client.connect() installed
-    attachClientDiagnostics(client, transport, () => process.exit(0))
-
-    // Set up cleanup handler
-    const cleanup = async () => {
-      log('\nClosing connection...')
-      await client.close()
-      // If auth was initialized and server was created, close it
-      if (server) {
-        server.close()
-      }
-    }
-    setupSignalHandlers(cleanup)
-
-    log('Connected successfully!')
-
-    try {
-      // Request tools list
-      log('Requesting tools list...')
-      const tools = await client.request({ method: 'tools/list' })
-      log('Tools:', JSON.stringify(tools, null, 2))
-    } catch (e) {
-      log('Error requesting tools list:', e)
-    }
-
-    try {
-      // Request resources list
-      log('Requesting resource list...')
-      const resources = await client.request({ method: 'resources/list' })
-      log('Resources:', JSON.stringify(resources, null, 2))
-    } catch (e) {
-      log('Error requesting resources list:', e)
-    }
-
-    // log('Listening for messages. Press Ctrl+C to exit.')
-    log('Exiting OK...')
-    // Only close the server if it was initialized
-    if (server) {
-      server.close()
-    }
-    process.exit(0)
+    // If auth was initialized and a callback server was created, close it
+    await listAndExit(client, transport, () => server?.close())
   } catch (error) {
     log('Fatal error:', error)
     // Only close the server if it was initialized
     if (server) {
       server.close()
     }
+    process.exit(1)
+  }
+}
+
+/**
+ * Lists the server's tools and resources, then exits.
+ *
+ * @param closeCallbackServer Closes the OAuth callback server, if a sign-in started one
+ */
+async function listAndExit(client: Client, transport: Transport, closeCallbackServer: () => void) {
+  // Log what arrives without displacing the dispatcher client.connect() installed
+  attachClientDiagnostics(client, transport, () => process.exit(0))
+
+  setupSignalHandlers(async () => {
+    log('\nClosing connection...')
+    await client.close()
+    closeCallbackServer()
+  })
+
+  log('Connected successfully!')
+
+  try {
+    log('Requesting tools list...')
+    const tools = await client.request({ method: 'tools/list' })
+    log('Tools:', JSON.stringify(tools, null, 2))
+  } catch (e) {
+    log('Error requesting tools list:', e)
+  }
+
+  try {
+    log('Requesting resource list...')
+    const resources = await client.request({ method: 'resources/list' })
+    log('Resources:', JSON.stringify(resources, null, 2))
+  } catch (e) {
+    log('Error requesting resources list:', e)
+  }
+
+  log('Exiting OK...')
+  closeCallbackServer()
+  process.exit(0)
+}
+
+/** Connects without setting up OAuth at all (`--no-oauth`). A 401 ends the run with an error. */
+async function runClientWithoutOAuth(serverUrl: string, headers: Record<string, string>, transportStrategy: TransportStrategy) {
+  const client = new Client({ name: 'mcp-remote', version: MCP_REMOTE_VERSION }, { capabilities: {} })
+  const refuseSignIn = async (): Promise<never> => {
+    throw new Error('A sign-in was requested, but --no-oauth is set')
+  }
+
+  try {
+    const transport = await connectToRemoteServer(client, serverUrl, undefined, headers, refuseSignIn, transportStrategy)
+    await listAndExit(client, transport, () => {})
+  } catch (error) {
+    log('Fatal error:', error)
     process.exit(1)
   }
 }
@@ -250,6 +276,7 @@ parseCommandLineArgs(process.argv.slice(2), 'Usage: mcp-remote-client <https://s
       serverUrlHash,
       authSuccessUrl,
       bindHost,
+      noOAuth,
     }) => {
       return runClient(
         serverUrl,
@@ -275,6 +302,7 @@ parseCommandLineArgs(process.argv.slice(2), 'Usage: mcp-remote-client <https://s
         serverUrlHash,
         authSuccessUrl,
         bindHost,
+        noOAuth,
       )
     },
   )
