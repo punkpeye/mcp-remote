@@ -3823,6 +3823,32 @@ describe('Feature: Bridging the modern surfaces a 2025-era client has never hear
     expect(serverSent.filter((message) => message.method === 'notifications/cancelled')).toHaveLength(0)
   })
 
+  it('Scenario: Cancelling from a native 2026-07-28 client closes the stream rather than posting the notification', async () => {
+    // A client that already speaks the modern era sends no `initialize`, so no handshake settles an
+    // era; its request carries the 2026-07-28 `_meta` and must still be cancelled by closing the stream
+    const clientSent: any[] = []
+    const serverSent: any[] = []
+    const transportToClient = clientTransport(clientSent)
+    const transportToServer = serverTransport(serverSent, () => undefined)
+    transportToServer.hasPerRequestStream = true
+    mcpProxy({ transportToClient, transportToServer, ignoredTools: [], protocolMode: 'auto' })
+
+    transportToClient.onmessage?.({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      id: 'call-1',
+      params: { name: 'slow', _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } },
+    } as any)
+    await vi.waitFor(() => expect(serverSent.filter((message) => message.method === 'tools/call')).toHaveLength(1))
+    const [, options] = transportToServer.send.mock.calls.find(([message]: any[]) => message.method === 'tools/call')
+    expect(options.requestSignal.aborted).toBe(false)
+
+    transportToClient.onmessage?.({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'call-1' } } as any)
+
+    await vi.waitFor(() => expect(options.requestSignal.aborted).toBe(true))
+    expect(serverSent.filter((message) => message.method === 'notifications/cancelled')).toHaveLength(0)
+  })
+
   it('Scenario: Every later resource subscription is honoured, not just the first', async () => {
     // The hook that reopens the stream used to be handed to the idle wait, which overwrote it and
     // never gave it back - so a second subscribe went nowhere
