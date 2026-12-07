@@ -24,6 +24,7 @@ import {
   TransportStrategy,
   discoverOAuthServerInfo,
   forgetRejectedAuthorization,
+  headersWithHeaderCommand,
 } from './lib/utils'
 import { KeepAliveConfig, StaticOAuthClientInformationFull, StaticOAuthClientMetadata } from './lib/types'
 import type { ProtocolMode } from './lib/protocol-era'
@@ -66,7 +67,12 @@ async function runProxy(
   protocolMode: ProtocolMode,
   authSuccessUrl?: string,
   bindHost?: string,
+  noOAuth = false,
 ) {
+  if (noOAuth) {
+    return runProxyWithoutOAuth(serverUrl, headers, transportStrategy, ignoredTools, keepAlive, protocolMode)
+  }
+
   // Set up event emitter for auth flow
   const events = new EventEmitter()
 
@@ -169,7 +175,13 @@ async function runProxy(
   // instance. Skipped when tokens are already on disk, so a warm start still binds nothing - and
   // skipped entirely under the device grant, which has no callback port to contend over.
   const signsInWithoutACallbackPort = useDeviceCode || useClientCredentials
-  if (!signsInWithoutACallbackPort && !(await hasUsableTokens(serverUrlHash)) && (await serverIssuesAuthChallenge(serverUrl, headers))) {
+  // With the `--header-command` headers on, so a server they satisfy is not mistaken for one that
+  // wants a sign-in
+  if (
+    !signsInWithoutACallbackPort &&
+    !(await hasUsableTokens(serverUrlHash)) &&
+    (await serverIssuesAuthChallenge(serverUrl, headersWithHeaderCommand(headers)))
+  ) {
     await authInitializer()
   }
 
@@ -305,6 +317,52 @@ to the CA certificate file. If using claude_desktop_config.json, this might look
   }
 }
 
+/**
+ * Runs the proxy for a server that is not signed in to with OAuth (`--no-oauth`).
+ *
+ * Nothing OAuth-shaped is set up: no discovery, no client registration, no callback port. A 401 at
+ * connect time ends the start with an error, and one mid-session is answered to the client as an
+ * error, because there is no sign-in to retry with - `--header-command`, if given, has already
+ * been run again for it by then.
+ */
+async function runProxyWithoutOAuth(
+  serverUrl: string,
+  headers: Record<string, string>,
+  transportStrategy: TransportStrategy,
+  ignoredTools: string[],
+  keepAlive: KeepAliveConfig,
+  protocolMode: ProtocolMode,
+) {
+  const localTransport = new StdioServerTransport()
+  const refuseSignIn = async (): Promise<never> => {
+    throw new Error('A sign-in was requested, but --no-oauth is set')
+  }
+
+  try {
+    const remoteTransport = await connectToRemoteServer(null, serverUrl, undefined, headers, refuseSignIn, transportStrategy, protocolMode)
+
+    mcpProxy({
+      transportToClient: localTransport,
+      transportToServer: remoteTransport,
+      ignoredTools,
+      keepAlive,
+      protocolMode,
+    })
+
+    await localTransport.start()
+    log('Local STDIO server running')
+    log(`Proxy established successfully between local STDIO and remote ${remoteTransport.constructor.name}`)
+
+    setupSignalHandlers(async () => {
+      await remoteTransport.close()
+      await localTransport.close()
+    })
+  } catch (error) {
+    log('Fatal error:', error)
+    process.exit(1)
+  }
+}
+
 // Parse command-line arguments and run the proxy
 parseCommandLineArgs(process.argv.slice(2), 'Usage: mcp-remote <https://server-url> [callback-port] [--debug]')
   .then(
@@ -335,6 +393,7 @@ parseCommandLineArgs(process.argv.slice(2), 'Usage: mcp-remote <https://server-u
       protocolMode,
       authSuccessUrl,
       bindHost,
+      noOAuth,
     }) => {
       return runProxy(
         serverUrl,
@@ -363,6 +422,7 @@ parseCommandLineArgs(process.argv.slice(2), 'Usage: mcp-remote <https://server-u
         protocolMode,
         authSuccessUrl,
         bindHost,
+        noOAuth,
       )
     },
   )

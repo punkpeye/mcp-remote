@@ -14,6 +14,7 @@ import {
   fetchWithMcpHeaders,
   discoverOAuthServerInfo,
   buildRedirectUrl,
+  headersWithHeaderCommand,
 } from './utils'
 import { getConfigDir } from './mcp-auth-config'
 import { Headers as UndiciHeaders } from 'undici'
@@ -375,6 +376,51 @@ describe('Feature: Command Line Arguments Parsing', () => {
     // Carrying on would send the request unauthenticated and surface far from the real mistake
     await expect(parseCommandLineArgs(['https://example.remote/server', '--header-file', '/nope/missing.txt'], 'usage')).rejects.toThrow(
       /Could not read the header file/,
+    )
+  })
+
+  it('Scenario: Headers from --header-command are fetched at startup and kept out of the fixed headers', async () => {
+    const command = `node -e "process.stdout.write('Authorization: Bearer from-command')"`
+
+    const result = await parseCommandLineArgs(
+      ['https://example.remote/server', '--header-command', command, '--header', 'X-Tenant: acme'],
+      'usage',
+    )
+
+    // The fixed headers key the credential cache, and a command's output changes on every run
+    expect(result.headers).toEqual({ 'X-Tenant': 'acme' })
+    expect(headersWithHeaderCommand(result.headers)).toEqual({ 'X-Tenant': 'acme', Authorization: 'Bearer from-command' })
+
+    // Parsing again without the flag clears it, so it cannot leak into a later configuration
+    await parseCommandLineArgs(['https://example.remote/server'], 'usage')
+    expect(headersWithHeaderCommand({})).toEqual({})
+  })
+
+  it('Scenario: A --header-command that fails at startup is fatal', async () => {
+    const command = `node -e "process.exit(2)"`
+    await expect(parseCommandLineArgs(['https://example.remote/server', '--header-command', command], 'usage')).rejects.toThrow(
+      /--header-command exited with code 2/,
+    )
+  })
+
+  it('Scenario: --header-command can be given only once', async () => {
+    const command = `node -e "process.stdout.write('A: 1')"`
+    await expect(
+      parseCommandLineArgs(['https://example.remote/server', '--header-command', command, '--header-command', command], 'usage'),
+    ).rejects.toThrow(/only once/)
+  })
+
+  it('Scenario: --no-oauth is reported back to the caller', async () => {
+    const result = await parseCommandLineArgs(['https://example.remote/server', '--no-oauth'], 'usage')
+    expect(result.noOAuth).toBe(true)
+
+    const without = await parseCommandLineArgs(['https://example.remote/server'], 'usage')
+    expect(without.noOAuth).toBe(false)
+  })
+
+  it('Scenario: --no-oauth cannot be combined with options that only apply to an OAuth sign-in', async () => {
+    await expect(parseCommandLineArgs(['https://example.remote/server', '--no-oauth', '--device-code'], 'usage')).rejects.toThrow(
+      /--no-oauth cannot be combined with --device-code/,
     )
   })
 

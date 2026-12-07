@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 // Shared state for the mocked SDK transports/clients. `vi.hoisted` lets the `vi.mock`
 // factories (which are hoisted above imports) reference this safely.
@@ -13,6 +13,8 @@ const mockState = vi.hoisted(() => ({
   connectFailuresRemaining: 1,
   // Number of remaining connects that should fail the way the SDK reports a refused fresh token.
   rejectedTokenFailuresRemaining: 0,
+  // Number of remaining connects refused with a 401 the way the SDK reports one with no auth provider.
+  providerlessRefusalsRemaining: 0,
   // Every authorization code handed to `finishAuth`, in order.
   finishAuthCalls: [] as string[],
   finishAuthGate: null as (() => Promise<void>) | null,
@@ -75,6 +77,12 @@ vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
       // The one-off "fallback test" client is what actually probes the server. Simulate the
       // server answering that probe with a 401, so the *test* transport is the one that receives
       // (and stores) the challenge — exactly as happens in real proxy mode.
+      // With no auth provider the SDK skips its 401 handling, and the refusal arrives as an
+      // ordinary HTTP error whose message is the server's body.
+      if (mockState.providerlessRefusalsRemaining > 0) {
+        mockState.providerlessRefusalsRemaining--
+        throw new SdkHttpError(SdkErrorCode.ClientHttpNotImplemented, 'Error POSTing to endpoint: Unauthorized', { status: 401 })
+      }
       if (mockState.rejectedTokenFailuresRemaining > 0) {
         mockState.rejectedTokenFailuresRemaining--
         throw new SdkHttpError(SdkErrorCode.ClientHttpAuthentication, 'Server returned 401 after re-authentication', { status: 401 })
@@ -89,7 +97,7 @@ vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
 })
 
 // Import after mocks are registered.
-import { connectToRemoteServer } from './utils'
+import { connectToRemoteServer, parseCommandLineArgs } from './utils'
 import type { AuthCodeResult } from './types'
 
 describe('connectToRemoteServer', () => {
@@ -100,8 +108,40 @@ describe('connectToRemoteServer', () => {
     mockState.transportOptions.length = 0
     mockState.connectFailuresRemaining = 1
     mockState.rejectedTokenFailuresRemaining = 0
+    mockState.providerlessRefusalsRemaining = 0
     // Keep test output quiet; connectToRemoteServer logs to stderr.
     vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  describe('with --no-oauth', () => {
+    beforeEach(async () => {
+      await parseCommandLineArgs(['https://mcp.example.com/mcp', '--no-oauth'], 'usage')
+      mockState.connectFailuresRemaining = 0
+    })
+
+    afterEach(async () => {
+      // The flag is process-wide; parse again so it cannot reach the tests that follow
+      await parseCommandLineArgs(['https://mcp.example.com/mcp'], 'usage')
+    })
+
+    it('Scenario: A 401 ends the connection with an error and starts no sign-in', async () => {
+      mockState.providerlessRefusalsRemaining = 1
+      const authInitializer = vi.fn()
+
+      await expect(
+        connectToRemoteServer(null, 'https://mcp.example.com/mcp', undefined, {}, authInitializer, 'http-first'),
+      ).rejects.toThrow(/--no-oauth is set/)
+      expect(authInitializer).not.toHaveBeenCalled()
+    })
+
+    it('Scenario: A server that accepts the request connects with no auth provider at all', async () => {
+      const authInitializer = vi.fn()
+
+      await expect(
+        connectToRemoteServer(null, 'https://mcp.example.com/mcp', undefined, {}, authInitializer, 'http-first'),
+      ).resolves.toBeDefined()
+      expect(authInitializer).not.toHaveBeenCalled()
+    })
   })
 
   it('completes auth on the transport that received the 401 challenge in proxy mode (regression: #270)', async () => {

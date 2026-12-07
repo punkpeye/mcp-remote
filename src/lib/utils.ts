@@ -54,6 +54,13 @@ import {
 import { fetchAuthorizationServerMetadata, type AuthorizationServerMetadata } from './authorization-server-metadata'
 import { createCookieJar } from './cookie-jar'
 import { fetchWithinOrigin } from './endpoint-policy'
+import {
+  DEFAULT_HEADER_COMMAND_TIMEOUT_MS,
+  parseHeaderLine,
+  startHeaderCommand,
+  withHeaderCommand,
+  type HeaderCommand,
+} from './header-command'
 import express from 'express'
 import { AddressInfo } from 'net'
 import { Server } from 'http'
@@ -255,6 +262,39 @@ let COOKIES_ENABLED = true
  * decision the command line already made.
  */
 let NON_INTERACTIVE_FLOW = false
+
+/**
+ * Set by `--no-oauth`: a 401 is reported as an error rather than answered with a sign-in.
+ *
+ * Global for the same reason `NON_INTERACTIVE_FLOW` is.
+ */
+let OAUTH_DISABLED = false
+
+/** The headers from `--header-command`, when one was given. See `header-command.ts`. */
+let HEADER_COMMAND: HeaderCommand | undefined
+
+/** What a 401 becomes under `--no-oauth`, naming the flags that decide what was sent. */
+const NO_OAUTH_UNAUTHORIZED =
+  'The remote server answered 401 Unauthorized, and --no-oauth is set, so no sign-in was started. ' +
+  'Check the credentials sent with --header, --header-file or --header-command.'
+
+/** Whether an error is the server refusing the request's credentials. */
+function isUnauthorizedResponse(error: unknown): boolean {
+  return error instanceof UnauthorizedError || (error instanceof SdkHttpError && error.status === 401)
+}
+
+/**
+ * The fixed headers with the current `--header-command` headers on top, for probes made outside
+ * the transports, such as the check for whether the server asks for a sign-in at all.
+ */
+export function headersWithHeaderCommand(headers: Record<string, string>): Record<string, string> {
+  return HEADER_COMMAND ? mergeHeaders(headers, HEADER_COMMAND.headers()) : headers
+}
+
+/** Applies `--header-command` to a fetch bound for the MCP server, or returns it as it is. */
+function withConfiguredHeaderCommand(fetchFn: FetchLike, serverUrl: string, staticHeaders: Record<string, string>): FetchLike {
+  return HEADER_COMMAND ? withHeaderCommand(fetchFn, HEADER_COMMAND, { serverUrl, staticHeaders, log }) : fetchFn
+}
 
 function cookieHeaderFor(url: string | URL): string | undefined {
   return COOKIES_ENABLED ? cookieJar.header(url) : undefined
@@ -2226,7 +2266,7 @@ export function mergeHeaders(...sources: HeaderSource[]): Record<string, string>
  * Creates and connects to a remote server with OAuth authentication
  * @param client The client to connect with
  * @param serverUrl The URL of the remote server
- * @param authProvider The OAuth client provider
+ * @param authProvider The OAuth client provider, or undefined under `--no-oauth`
  * @param headers Additional headers to send with the request
  * @param authInitializer Function to initialize authentication when needed
  * @param transportStrategy Strategy for selecting transport type ('sse-only', 'http-only', 'sse-first', 'http-first')
@@ -2237,7 +2277,7 @@ export function mergeHeaders(...sources: HeaderSource[]): Record<string, string>
 export async function connectToRemoteServer(
   client: Client | null,
   serverUrl: string,
-  authProvider: OAuthClientProvider,
+  authProvider: OAuthClientProvider | undefined,
   headers: Record<string, string>,
   authInitializer: AuthInitializer,
   transportStrategy: TransportStrategy = 'http-first',
@@ -2250,9 +2290,12 @@ export async function connectToRemoteServer(
   // The SDK redeems refresh tokens through the transport's fetch too, after a 401, and the provider
   // holds those to one use per host - see `coordinateTokenRequests`. The event stream's fetch goes
   // the same way, so a 401 on the stream counts as a refused token like any other.
-  const transportFetch = coordinatedFetch(authProvider, fetchWithMcpHeaders)
+  const transportFetch = coordinatedFetch(authProvider, withConfiguredHeaderCommand(fetchWithMcpHeaders, serverUrl, headers))
   // The casts bridge types only, as for `fetchWithMcpHeaders`
-  const eventStreamFetch = coordinatedFetch(authProvider, fetch as unknown as FetchLike) as unknown as typeof fetch
+  const eventStreamFetch = coordinatedFetch(
+    authProvider,
+    withConfiguredHeaderCommand(fetch as unknown as FetchLike, serverUrl, headers),
+  ) as unknown as typeof fetch
   // Every transport below runs the SDK's discovery - on a 401, and again in finishAuth - so each
   // one has to be told; a transport left out would still reject the metadata the others accepted.
   const skipIssuerMetadataValidation = skipsIssuerMetadataValidation(authProvider)
@@ -2368,6 +2411,14 @@ export async function connectToRemoteServer(
 
     return transport
   } catch (error: any) {
+    // Without a provider the SDK reports a 401 as an ordinary HTTP error, whose message is the
+    // server's body - and a body saying "Unauthorized" would otherwise be taken for a sign-in
+    // request below, starting the very flow `--no-oauth` is there to rule out.
+    if (OAUTH_DISABLED && isUnauthorizedResponse(error)) {
+      log(NO_OAUTH_UNAUTHORIZED)
+      throw new Error(NO_OAUTH_UNAUTHORIZED, { cause: error })
+    }
+
     // Check if it's a protocol error and we should attempt fallback
     // SdkHttpError carries the HTTP status on `status`; `code` is an SdkErrorCode string
     const httpStatusCode = error instanceof SdkHttpError ? error.status : null
@@ -2407,7 +2458,7 @@ export async function connectToRemoteServer(
         protocolMode,
         recursionReasons,
       )
-    } else if (isRejectedAfterAuthorizing(error)) {
+    } else if (authProvider && isRejectedAfterAuthorizing(error)) {
       // Nothing else clears this. The token is on disk, the SDK will not ask for another while it
       // holds one, and the server will not take the one it has - so every run fails here until the
       // credential is deleted by hand. Discarding it puts the next attempt back on the ordinary
@@ -2518,7 +2569,7 @@ export async function connectToRemoteServer(
 
       // The code may belong to a flow another instance started, whose verifier is not this one's
       try {
-        if (state && 'useAuthorizationState' in authProvider && typeof authProvider.useAuthorizationState === 'function') {
+        if (state && authProvider && 'useAuthorizationState' in authProvider && typeof authProvider.useAuthorizationState === 'function') {
           authProvider.useAuthorizationState(state)
         }
 
@@ -2966,12 +3017,6 @@ export function parseSecondsOption(args: string[], flag: string, { allowZero = f
   return Math.round(seconds * 1000)
 }
 
-/** Splits `Name: value` into its parts, or undefined if it is not that shape. */
-function parseHeaderLine(line: string): { name: string; value: string } | undefined {
-  const match = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/)
-  return match ? { name: match[1], value: match[2] } : undefined
-}
-
 /**
  * Reads headers from a file, one `Name: value` per line, `#` for comments.
  *
@@ -3050,8 +3095,17 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
 
   // Process headers
   const headers: Record<string, string> = {}
+  let headerCommand: string | undefined
   let i = 0
   while (i < args.length) {
+    // Taken out of `args` like `--header`, because its value is a shell command that can contain
+    // anything - including text that looks like one of the flags read below.
+    if (args[i] === '--header-command' && i < args.length - 1) {
+      if (headerCommand !== undefined) throw new Error('--header-command can be given only once')
+      headerCommand = args[i + 1]
+      args.splice(i, 2)
+      continue
+    }
     if (args[i] === '--header' && i < args.length - 1) {
       const value = args[i + 1]
       const parsed = parseHeaderLine(value)
@@ -3361,6 +3415,25 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
   // Both finish inside the provider's redirect step, so neither has a code arriving at a port
   NON_INTERACTIVE_FLOW = useDeviceCode || useClientCredentials
 
+  // For servers that authenticate some other way - a header, or a credential `--header-command`
+  // fetches. A 401 then ends in an error instead of a sign-in, and no browser is ever opened.
+  const noOAuth = args.includes('--no-oauth')
+  if (noOAuth) {
+    const oauthOnly = [
+      useDeviceCode && '--device-code',
+      useClientCredentials && '--client-credentials',
+      staticOAuthClientMetadata && '--static-oauth-client-metadata',
+      staticOAuthClientInfo && '--static-oauth-client-info',
+      clientMetadataUrl && '--client-metadata-url',
+      authorizationServer && '--authorization-server',
+    ].filter(Boolean)
+    if (oauthOnly.length > 0) {
+      throw new Error(`--no-oauth cannot be combined with ${oauthOnly.join(', ')}, which only apply to an OAuth sign-in`)
+    }
+    log('OAuth disabled; a 401 from the server will be reported as an error and no browser will be opened')
+  }
+  OAUTH_DISABLED = noOAuth
+
   // An MCP server that verifies who the caller is, rather than what they may do, wants the ID token
   const useIdToken = args.includes('--use-id-token')
   if (useIdToken) {
@@ -3466,6 +3539,18 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     headers[key] = substituteEnvVars(value, `header '${key}'`)
   }
 
+  // Run once now, so a command that cannot produce credentials stops the start rather than
+  // surfacing as a refused request later. Its headers stay out of `headers`: they change on every
+  // run, and `headers` is part of the hash that keys the credential cache and the callback port.
+  if (headerCommand !== undefined) {
+    const timeoutMs = parseSecondsOption(args, '--header-command-timeout') ?? DEFAULT_HEADER_COMMAND_TIMEOUT_MS
+    HEADER_COMMAND = await startHeaderCommand(headerCommand, { timeoutMs, serverUrl, warn: log, debug: debugLog })
+    // Names only, as for the fixed headers above
+    log(`Using headers from --header-command: ${Object.keys(HEADER_COMMAND.headers()).join(', ')}`)
+  } else {
+    HEADER_COMMAND = undefined
+  }
+
   // Calculate hash with all parsed parameters for cache isolation
   const serverUrlHash = getServerUrlHash(
     serverUrl,
@@ -3539,6 +3624,7 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     protocolMode,
     authSuccessUrl,
     bindHost,
+    noOAuth,
   }
 }
 

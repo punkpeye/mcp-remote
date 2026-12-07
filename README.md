@@ -89,6 +89,35 @@ X-Custom-Header: custom-value
 
 A file that cannot be read is an error rather than a warning, so a mistyped path fails immediately instead of sending the request unauthenticated.
 
+### Headers from a command
+
+`--header` and `--header-file` are read once, at startup. For a short-lived credential — a token from an SSO helper, a vault lease, an exchange backed by the user's Windows or Kerberos login — use `--header-command`, which runs a command to produce the headers:
+
+```json
+      "args": [
+        "mcp-remote",
+        "https://remote.mcp.server/mcp",
+        "--header-command",
+        "my-token-helper --print-headers",
+        "--no-oauth"
+      ]
+```
+
+- The command runs through the shell, at startup and again whenever the server answers **401**; the refused request is then retried once with the new headers. Requests refused at the same time share a single run.
+- It prints either `Name: value` lines (`#` starts a comment, as in a header file) or a JSON object such as `{"Authorization": "Bearer abc"}`.
+- It is told which server it is for in the `MCP_REMOTE_SERVER_URL` environment variable.
+- It must finish within 30 seconds, or within `--header-command-timeout <seconds>`.
+- If it fails at startup, mcp-remote exits with an error. Its output is never logged, and its stderr goes to the `--debug` log only.
+- Its headers replace any `--header` or `--header-file` header of the same name. They are sent only to the MCP server's own origin, never to a separate authorization server, and they do not replace an `Authorization` header set by a completed OAuth sign-in.
+
+### Servers that do not use OAuth
+
+By default a 401 starts an OAuth sign-in, which opens a browser. For a server that authenticates some other way — a fixed header, or one from `--header-command` — pass `--no-oauth`:
+
+- No OAuth discovery, client registration or callback server is set up, and no browser is ever opened.
+- A 401 when connecting ends the start with an error naming the flags that decide what was sent. A 401 later in the session is returned to the client as an error, after `--header-command` (if given) has been run again.
+- It cannot be combined with the options that only apply to a sign-in, such as `--device-code`, `--client-credentials` or `--authorization-server`.
+
 ### Multiple Instances
 
 To run multiple instances of the same remote server with different configurations (e.g., different Atlassian tenants), use the `--resource` flag to isolate OAuth sessions:
