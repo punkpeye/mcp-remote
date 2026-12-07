@@ -431,6 +431,23 @@ describe('Feature: Command Line Arguments Parsing', () => {
     expect(result.serverUrl).toBe('http://example.com/sse')
   })
 
+  it('Scenario: Accept an HTTP URL on the IPv6 loopback address', async () => {
+    // Given an HTTP URL on ::1, which is loopback just like 127.0.0.1 and localhost
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((code?: string | number | null | undefined) => {
+      throw new Error(`process.exit:${code}`)
+    })
+
+    try {
+      // When parsing the command line arguments
+      const result = await parseCommandLineArgs(['http://[::1]:3000/mcp'], 'test usage')
+
+      // Then the URL should be accepted without --allow-http
+      expect(result.serverUrl).toBe('http://[::1]:3000/mcp')
+    } finally {
+      exitSpy.mockRestore()
+    }
+  })
+
   it('Scenario: Accept HTTPS URLs without --allow-http flag', async () => {
     // Given command line arguments with HTTPS URL only
     const args = ['https://example.com/sse']
