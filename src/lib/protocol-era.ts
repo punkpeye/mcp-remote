@@ -236,6 +236,16 @@ export function stampModernMeta<T extends { params?: any }>(
 }
 
 /**
+ * Whether a message a client wrote already carries a modern (2026-07-28+) protocol version in its
+ * own `_meta`. A client that already speaks the modern era sends no `initialize`, so no handshake
+ * settles an era for it; its requests are recognised one at a time here instead.
+ */
+export function carriesModernMeta(message: { params?: any }): boolean {
+  const version = message.params?._meta?.[PROTOCOL_VERSION_META_KEY]
+  return typeof version === 'string' && version >= FIRST_MODERN_PROTOCOL_VERSION
+}
+
+/**
  * Methods a 2026-07-28 server has no answer for, which this proxy therefore answers itself.
  *
  * `ping` is the one that matters in practice: it is simply gone from the modern era, and a client

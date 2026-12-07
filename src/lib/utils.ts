@@ -25,6 +25,7 @@ import {
   unacknowledgedSubscriptions,
   localAnswerFor,
   MAX_INPUT_REQUIRED_ROUNDS,
+  carriesModernMeta,
   readEraFromDiscoverResponse,
   stampModernMeta,
   stripSubscriptionMeta,
@@ -1590,19 +1591,21 @@ export function mcpProxy({
       return
     }
 
-    if (era?.era === 'modern' && message.method) {
-      // An ordinary request is cancelled the way the modern era defines it: by closing the stream its
-      // answer would arrive on. Forwarded instead, the notification would leave the server working.
-      if (message.method === 'notifications/cancelled' && modernRequestAborts.has(message.params?.requestId)) {
-        const cancelledId = message.params.requestId
-        const abort = modernRequestAborts.get(cancelledId)!
-        modernRequestAborts.delete(cancelledId)
-        modernOriginals.delete(cancelledId)
-        debugLog('Cancelling a request by closing its response stream', { id: cancelledId })
-        abort.abort()
-        return
-      }
+    // An ordinary request is cancelled the way the modern era defines it: by closing the stream its
+    // answer would arrive on. Forwarded instead, the notification would leave the server working.
+    // This holds whether the era was negotiated modern or the client speaks 2026-07-28 natively (no
+    // handshake settled an era, and the request was recognised by its own `_meta` in `sendToServer`).
+    if (message.method === 'notifications/cancelled' && modernRequestAborts.has(message.params?.requestId)) {
+      const cancelledId = message.params.requestId
+      const abort = modernRequestAborts.get(cancelledId)!
+      modernRequestAborts.delete(cancelledId)
+      modernOriginals.delete(cancelledId)
+      debugLog('Cancelling a request by closing its response stream', { id: cancelledId })
+      abort.abort()
+      return
+    }
 
+    if (era?.era === 'modern' && message.method) {
       // A cancellation names the id the client knows; the server is working under the id this proxy
       // minted for the retry leg, so the notification has to be re-addressed or it cancels nothing
       if (message.method === 'notifications/cancelled' && liveExchanges.has(message.params?.requestId)) {
@@ -1740,9 +1743,10 @@ export function mcpProxy({
       modernOriginals.set(message.id!, message)
     }
 
-    // Closing this request's stream is how a modern server learns that the client cancelled it
-    const abort =
-      era?.era === 'modern' && awaitsAnswer && transportToServer.hasPerRequestStream === true ? new AbortController() : undefined
+    // Closing this request's stream is how a modern server learns that the client cancelled it. The
+    // era may have been negotiated, or the client may speak 2026-07-28 natively and carry it per request.
+    const treatAsModern = era?.era === 'modern' || (era === null && carriesModernMeta(message))
+    const abort = treatAsModern && awaitsAnswer && transportToServer.hasPerRequestStream === true ? new AbortController() : undefined
     if (abort) modernRequestAborts.set(message.id!, abort)
     const forgetAbort = () => {
       if (abort && modernRequestAborts.get(message.id!) === abort) modernRequestAborts.delete(message.id!)
