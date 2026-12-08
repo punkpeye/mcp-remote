@@ -66,6 +66,27 @@ describe('Feature: Cookie-based session stickiness', () => {
       expect(jar.header('https://mcp.example.com/other')).toBeUndefined()
     })
 
+    it('Scenario: Cookies with the same name on different paths are kept apart', () => {
+      // Given a server that names a session cookie at the origin and a narrower one below it
+      const jar = createCookieJar()
+      jar.capture('https://mcp.example.com/mcp', setting('session=root; Path=/', 'session=stream; Path=/mcp'))
+
+      // Then the narrower one is sent first where both apply (RFC 6265 5.4)...
+      expect(jar.header('https://mcp.example.com/mcp')).toBe('session=stream; session=root')
+      // ...and neither replaces the other elsewhere
+      expect(jar.header('https://mcp.example.com/other')).toBe('session=root')
+    })
+
+    it('Scenario: Expiring a path-scoped cookie leaves the one at another path alone', () => {
+      // Given the same two cookies, and a server ending only the narrower session
+      const jar = createCookieJar()
+      jar.capture('https://mcp.example.com/mcp', setting('session=root; Path=/', 'session=stream; Path=/mcp'))
+      jar.capture('https://mcp.example.com/mcp', setting('session=; Path=/mcp; Max-Age=0'))
+
+      // Then the cookie at / is still there to send
+      expect(jar.header('https://mcp.example.com/mcp')).toBe('session=root')
+    })
+
     it('Scenario: A cookie with no Path defaults to the directory it came from', () => {
       // RFC 6265 5.1.4: the last segment is dropped, so this scopes to /app, not /app/sse
       const jar = createCookieJar()
