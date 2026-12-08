@@ -25,11 +25,19 @@ import { debugLog } from './utils'
 type CookieSource = { headers: { getSetCookie?: () => string[] } }
 
 interface StoredCookie {
+  name: string
   value: string
   path: string
   /** Absolute, in ms. Undefined for a session cookie, which lives as long as this process. */
   expiresAt?: number
 }
+
+/**
+ * RFC 6265 5.3: a cookie is identified by its name and path, not its name alone. Servers do set the
+ * same name at different scopes, and keeping only one of them loses the other or replays it where it
+ * was never meant to go.
+ */
+const cookieKey = (name: string, path: string) => `${name}\u0000${path}`
 
 export interface CookieJar {
   /** Records what a response set, so later requests to the same origin carry it. */
@@ -61,16 +69,21 @@ export function createCookieJar(): CookieJar {
 
         // An expiry already in the past is a deletion, not a cookie
         if (cookie.expiresAt !== undefined && cookie.expiresAt <= Date.now()) {
-          jar.delete(cookie.name)
+          jar.delete(cookieKey(cookie.name, cookie.path))
           continue
         }
 
-        jar.set(cookie.name, { value: cookie.value, path: cookie.path, expiresAt: cookie.expiresAt })
+        jar.set(cookieKey(cookie.name, cookie.path), {
+          name: cookie.name,
+          value: cookie.value,
+          path: cookie.path,
+          expiresAt: cookie.expiresAt,
+        })
       }
 
       // Names only. A stickiness cookie is a routing hint, but a session cookie is a credential,
       // and this goes to stderr, which MCP clients capture into their own logs.
-      debugLog('Stored cookies set by the remote server', { origin: target.origin, names: [...jar.keys()] })
+      debugLog('Stored cookies set by the remote server', { origin: target.origin, names: [...jar.values()].map((cookie) => cookie.name) })
     },
 
     header(url) {
@@ -79,16 +92,21 @@ export function createCookieJar(): CookieJar {
       if (!jar) return undefined
 
       const now = Date.now()
-      const pairs: string[] = []
+      const matching: StoredCookie[] = []
 
-      for (const [name, cookie] of jar) {
+      for (const [key, cookie] of jar) {
         if (cookie.expiresAt !== undefined && cookie.expiresAt <= now) {
-          jar.delete(name)
+          jar.delete(key)
           continue
         }
         if (!pathMatches(target.pathname, cookie.path)) continue
-        pairs.push(`${name}=${cookie.value}`)
+        matching.push(cookie)
       }
+
+      // RFC 6265 5.4: the longer path comes first, so a server that reads the first cookie of a
+      // given name sees the one scoped most narrowly to the request.
+      matching.sort((a, b) => b.path.length - a.path.length)
+      const pairs = matching.map((cookie) => `${cookie.name}=${cookie.value}`)
 
       return pairs.length > 0 ? pairs.join('; ') : undefined
     },
