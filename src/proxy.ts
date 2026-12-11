@@ -30,6 +30,7 @@ import { KeepAliveConfig, StaticOAuthClientInformationFull, StaticOAuthClientMet
 import type { ProtocolMode } from './lib/protocol-era'
 import { NodeOAuthClientProvider } from './lib/node-oauth-client-provider'
 import { createLazyAuthCoordinator, hasUsableTokens, serverIssuesAuthChallenge } from './lib/coordination'
+import { watchStdinClose } from './lib/stdin-watch'
 
 /** A transport that can redeem an authorization code, which the `Transport` interface does not promise. */
 type AuthCompletable = Transport & { finishAuth: (code: string, iss?: string) => Promise<void> }
@@ -146,6 +147,14 @@ async function runProxy(
   // Keep track of the server instance for cleanup
   let server: any = null
 
+  const signsInWithoutACallbackPort = useDeviceCode || useClientCredentials
+
+  // A host that goes away while a browser sign-in is pending must not leave this process holding the
+  // callback port. Handed off just before the local transport starts reading stdin itself. A sign-in
+  // that binds no port is not watched: it holds nothing, and cron and CI runners start a process on a
+  // pipe that is already closed, which would end that sign-in before it began.
+  const stdinWatch = signsInWithoutACallbackPort ? undefined : watchStdinClose(() => process.exit(0))
+
   // Define an auth initializer function
   const authInitializer = async (options?: { forceRefresh?: boolean }) => {
     const authState = await authCoordinator.initializeAuth(options)
@@ -174,7 +183,6 @@ async function runProxy(
   // issued its own PKCE challenge - which is what produced one registration and one tab per
   // instance. Skipped when tokens are already on disk, so a warm start still binds nothing - and
   // skipped entirely under the device grant, which has no callback port to contend over.
-  const signsInWithoutACallbackPort = useDeviceCode || useClientCredentials
   // With the `--header-command` headers on, so a server they satisfy is not mistaken for one that
   // wants a sign-in
   if (
@@ -270,6 +278,7 @@ async function runProxy(
     })
 
     // Start the local STDIO server
+    stdinWatch?.handOff()
     await localTransport.start()
     log('Local STDIO server running')
     log(`Proxy established successfully between local STDIO and remote ${remoteTransport.constructor.name}`)
