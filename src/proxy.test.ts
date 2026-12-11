@@ -34,6 +34,7 @@ vi.mock('./lib/node-oauth-client-provider', () => ({
     }
   },
 }))
+vi.mock('./lib/stdin-watch', () => ({ watchStdinClose: vi.fn(() => ({ handOff: vi.fn() })) }))
 vi.mock('./lib/coordination', () => ({
   createLazyAuthCoordinator: mocked.createLazyAuthCoordinator,
   hasUsableTokens: vi.fn().mockResolvedValue(true),

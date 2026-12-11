@@ -30,6 +30,7 @@ import { KeepAliveConfig, StaticOAuthClientInformationFull, StaticOAuthClientMet
 import type { ProtocolMode } from './lib/protocol-era'
 import { NodeOAuthClientProvider } from './lib/node-oauth-client-provider'
 import { createLazyAuthCoordinator, hasUsableTokens, serverIssuesAuthChallenge } from './lib/coordination'
+import { watchStdinClose } from './lib/stdin-watch'
 
 /** A transport that can redeem an authorization code, which the `Transport` interface does not promise. */
 type AuthCompletable = Transport & { finishAuth: (code: string, iss?: string) => Promise<void> }
@@ -145,6 +146,10 @@ async function runProxy(
 
   // Keep track of the server instance for cleanup
   let server: any = null
+
+  // A host that goes away while a first sign-in is pending must not leave this process holding the
+  // callback port. Handed off just before the local transport starts reading stdin itself.
+  const stdinWatch = watchStdinClose(() => process.exit(0))
 
   // Define an auth initializer function
   const authInitializer = async (options?: { forceRefresh?: boolean }) => {
@@ -270,6 +275,7 @@ async function runProxy(
     })
 
     // Start the local STDIO server
+    stdinWatch.handOff()
     await localTransport.start()
     log('Local STDIO server running')
     log(`Proxy established successfully between local STDIO and remote ${remoteTransport.constructor.name}`)
@@ -334,6 +340,7 @@ async function runProxyWithoutOAuth(
   protocolMode: ProtocolMode,
 ) {
   const localTransport = new StdioServerTransport()
+  const stdinWatch = watchStdinClose(() => process.exit(0))
   const refuseSignIn = async (): Promise<never> => {
     throw new Error('A sign-in was requested, but --no-oauth is set')
   }
@@ -349,6 +356,7 @@ async function runProxyWithoutOAuth(
       protocolMode,
     })
 
+    stdinWatch.handOff()
     await localTransport.start()
     log('Local STDIO server running')
     log(`Proxy established successfully between local STDIO and remote ${remoteTransport.constructor.name}`)
