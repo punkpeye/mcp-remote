@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocked = vi.hoisted(() => {
   const completeAuthorization = vi.fn()
@@ -17,6 +17,9 @@ const mocked = vi.hoisted(() => {
     remoteTransport: { finishAuth } as { finishAuth?: typeof finishAuth },
     reauthorize: undefined as (() => Promise<void>) | undefined,
     providerOptions: undefined as { ensureCallbackServer?: () => Promise<{ skipBrowserAuth: boolean }> } | undefined,
+    cliFlags: {} as Record<string, boolean>,
+    watchStdinClose: vi.fn(() => ({ handOff: vi.fn() })),
+    setupSignalHandlers: vi.fn(),
   }
 })
 
@@ -34,14 +37,14 @@ vi.mock('./lib/node-oauth-client-provider', () => ({
     }
   },
 }))
-vi.mock('./lib/stdin-watch', () => ({ watchStdinClose: vi.fn(() => ({ handOff: vi.fn() })) }))
+vi.mock('./lib/stdin-watch', () => ({ watchStdinClose: mocked.watchStdinClose }))
 vi.mock('./lib/coordination', () => ({
   createLazyAuthCoordinator: mocked.createLazyAuthCoordinator,
   hasUsableTokens: vi.fn().mockResolvedValue(true),
   serverIssuesAuthChallenge: vi.fn(),
 }))
 vi.mock('./lib/utils', () => ({
-  parseCommandLineArgs: vi.fn().mockResolvedValue({
+  parseCommandLineArgs: vi.fn(async () => ({
     serverUrl: 'https://mcp.example.com/mcp',
     callbackPath: '/custom/callback',
     callbackPort: 3600,
@@ -51,13 +54,14 @@ vi.mock('./lib/utils', () => ({
     serverUrlHash: 'proxy-completion',
     authSuccessUrl: 'https://app.example.com/cli-connected',
     bindHost: '0.0.0.0',
-  }),
+    ...mocked.cliFlags,
+  })),
   connectToRemoteServer: vi.fn(async () => mocked.remoteTransport),
   discoverOAuthServerInfo: vi.fn().mockResolvedValue({ authorizationServerUrl: 'https://issuer.example.com' }),
   mcpProxy: vi.fn((options: { reauthorize: () => Promise<void> }) => {
     mocked.reauthorize = options.reauthorize
   }),
-  setupSignalHandlers: vi.fn(),
+  setupSignalHandlers: mocked.setupSignalHandlers,
   fetchWithMcpHeaders: vi.fn(),
   forgetRejectedAuthorization: vi.fn(),
   debugLog: vi.fn(),
@@ -175,4 +179,37 @@ describe('proxy OAuth browser completion', () => {
 
     await expect(mocked.providerOptions!.ensureCallbackServer!()).resolves.toEqual({ skipBrowserAuth: true })
   })
+})
+
+describe('watching stdin while the proxy starts', () => {
+  afterEach(() => {
+    mocked.cliFlags = {}
+  })
+
+  /** Starts the proxy with the given flags and waits until it is running */
+  async function start(flags: Record<string, boolean> = {}) {
+    vi.resetModules()
+    vi.clearAllMocks()
+    mocked.cliFlags = flags
+    await import('./proxy')
+    await vi.waitFor(() => expect(mocked.setupSignalHandlers).toHaveBeenCalled())
+  }
+
+  it('watches through a browser sign-in, which binds the callback port, and hands stdin back', async () => {
+    await start()
+
+    expect(mocked.watchStdinClose).toHaveBeenCalledTimes(1)
+    expect(mocked.watchStdinClose.mock.results[0].value.handOff).toHaveBeenCalledTimes(1)
+  })
+
+  // Cron and CI runners start a process on a pipe that is already closed. Watched, a headless
+  // sign-in - or a --no-oauth connection check - would exit 0 before it began
+  it.each(['useDeviceCode', 'useClientCredentials', 'noOAuth'])(
+    'leaves stdin alone with %s, which binds no callback port',
+    async (flag) => {
+      await start({ [flag]: true })
+
+      expect(mocked.watchStdinClose).not.toHaveBeenCalled()
+    },
+  )
 })

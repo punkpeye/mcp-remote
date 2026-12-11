@@ -18,8 +18,10 @@ import { log } from './utils'
  * that transport starts.
  *
  * Only a pipe or a socket is watched. Those are what a host connects to a server it spawns. A
- * terminal ends on Ctrl-D, which has never meant "stop signing in", and `/dev/null` - a cron job, or
- * a container started without `-i`, signing in once to leave tokens behind - ends immediately.
+ * terminal ends on Ctrl-D, which has never meant "stop signing in", and `/dev/null` - a container
+ * started without `-i`, signing in once to leave tokens behind - ends immediately. Cron and CI
+ * runners start a process on a pipe that is already closed, which is why `runProxy` does not watch
+ * the sign-ins they run: the ones that bind no callback port.
  */
 interface StdinWatch {
   /** Stops watching and puts back what was read, ready for the local transport to start. */
