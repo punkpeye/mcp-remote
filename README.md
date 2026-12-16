@@ -427,6 +427,19 @@ You can specify multiple `--ignore-tool` flags to ignore different patterns. Exa
 - `*account` - ignores all tools ending with "account" (e.g., `getAccount`, `updateAccount`)
 - `exactTool` - ignores only the tool named exactly "exactTool"
 
+* To add your own instructions to the ones the remote server sends, add the `--instructions-file` flag with the path to a text file. An MCP server describes how to use it in the `instructions` field of its `initialize` result, and the client passes that on to the model. The contents of the file are placed ahead of the server's own instructions, so they survive a client that cuts the field short, and they are delivered even if the server sends none.
+
+```json
+      "args": [
+        "mcp-remote",
+        "https://remote.mcp.server/sse",
+        "--instructions-file",
+        "/path/to/instructions.md"
+      ]
+```
+
+  A file that cannot be read is an error rather than a warning. An empty file is ignored.
+
 * To change the timeout for the OAuth callback (by default `30` seconds), add the `--auth-timeout` flag with a value in seconds. This is useful if the authentication process on the server side takes a long time.
 
 ```json

@@ -61,6 +61,7 @@ import {
   withHeaderCommand,
   type HeaderCommand,
 } from './header-command'
+import { loadInstructionsFile, withLocalInstructions } from './instructions'
 import express from 'express'
 import { AddressInfo } from 'net'
 import { Server } from 'http'
@@ -733,6 +734,9 @@ export function mcpProxy({
         if ('error' in translated) return { jsonrpc: '2.0' as const, id: res.id, error: translated.error }
         res = { ...res, result: translated.result }
       }
+
+      // The handshake result is where a server describes itself, and where `--instructions-file` adds to it
+      if (req.method === 'initialize' && res.result !== undefined) return { ...res, result: withLocalInstructions(res.result) }
 
       if (req.method !== 'tools/list') return res
       // Not every answer to tools/list carries a tool list: a JSON-RPC error response has no
@@ -3124,6 +3128,8 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     }
     i++
   }
+
+  await loadInstructionsFile(args, log)
 
   const serverUrl = args[0]
   const specifiedPort = args[1] ? parseInt(args[1]) : undefined
