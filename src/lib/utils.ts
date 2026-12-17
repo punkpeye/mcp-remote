@@ -735,8 +735,11 @@ export function mcpProxy({
         res = { ...res, result: translated.result }
       }
 
-      // The handshake result is where a server describes itself, and where `--instructions-file` adds to it
-      if (req.method === 'initialize' && res.result !== undefined) return { ...res, result: withLocalInstructions(res.result) }
+      // Where a server describes itself, and where `--instructions-file` adds to it: the handshake result,
+      // or the `server/discover` result a client speaking 2026-07-28 natively asks for instead. The
+      // proxy's own probe never gets here - its id is settled before the transformer sees it
+      const describesServer = req.method === 'initialize' || req.method === 'server/discover'
+      if (describesServer && res.result !== undefined) return { ...res, result: withLocalInstructions(res.result) }
 
       if (req.method !== 'tools/list') return res
       // Not every answer to tools/list carries a tool list: a JSON-RPC error response has no

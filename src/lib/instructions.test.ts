@@ -216,5 +216,27 @@ describe('Feature: Instructions from --instructions-file', () => {
       await vi.waitFor(() => expect(clientSent).toHaveLength(1))
       expect(clientSent[0]).toMatchObject({ id: 0, result: { instructions: 'Prefer the search tool.\n\nFrom the server.' } })
     })
+
+    it('Scenario: A client speaking 2026-07-28 natively finds them in its own server/discover result', async () => {
+      // Such a client sends no `initialize`: it asks the server to describe itself, and the answer
+      // is forwarded rather than synthesized
+      await loadInstructionsFile([SERVER, '--instructions-file', instructionsFile('Prefer the search tool.')])
+      const clientSent: any[] = []
+      const transportToClient = clientTransport(clientSent)
+      const transportToServer = serverTransport(
+        answering('server/discover', { supportedVersions: ['2026-07-28'], capabilities: { tools: {} }, instructions: 'From the server.' }),
+      )
+      mcpProxy({ transportToClient, transportToServer, ignoredTools: [], protocolMode: 'auto' })
+
+      transportToClient.onmessage?.({
+        jsonrpc: '2.0',
+        method: 'server/discover',
+        id: 'discover-1',
+        params: { _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' } },
+      } as any)
+
+      await vi.waitFor(() => expect(clientSent).toHaveLength(1))
+      expect(clientSent[0]).toMatchObject({ id: 'discover-1', result: { instructions: 'Prefer the search tool.\n\nFrom the server.' } })
+    })
   })
 })
