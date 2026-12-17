@@ -3020,6 +3020,15 @@ export function parseSecondsOption(args: string[], flag: string, { allowZero = f
 }
 
 /**
+ * Reads a UTF-8 text file without its byte order mark. Windows PowerShell 5.1 and older editors add
+ * one, and left in place it becomes part of the first header name or makes JSON.parse throw.
+ */
+async function readTextFile(filePath: string): Promise<string> {
+  const contents = await readFile(filePath, 'utf8')
+  return contents.charCodeAt(0) === 0xfeff ? contents.slice(1) : contents
+}
+
+/**
  * Reads headers from a file, one `Name: value` per line, `#` for comments.
  *
  * A file exists to keep credentials out of the process arguments, where every other user on the
@@ -3033,7 +3042,7 @@ export function parseSecondsOption(args: string[], flag: string, { allowZero = f
 async function readHeaderFile(filePath: string): Promise<Record<string, string>> {
   let contents: string
   try {
-    contents = await readFile(filePath, 'utf8')
+    contents = await readTextFile(filePath)
   } catch (error) {
     throw new Error(`Could not read the header file ${filePath}: ${(error as Error).message}`, { cause: error })
   }
@@ -3306,7 +3315,7 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     const staticOAuthClientMetadataArg = args[staticOAuthClientMetadataIndex + 1]
     if (staticOAuthClientMetadataArg.startsWith('@')) {
       const filePath = staticOAuthClientMetadataArg.slice(1)
-      staticOAuthClientMetadata = JSON.parse(await readFile(filePath, 'utf8'))
+      staticOAuthClientMetadata = JSON.parse(await readTextFile(filePath))
       log(`Using static OAuth client metadata from file: ${filePath}`)
     } else {
       staticOAuthClientMetadata = JSON.parse(staticOAuthClientMetadataArg)
@@ -3322,7 +3331,7 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     const staticOAuthClientInfoArg = args[staticOAuthClientInfoIndex + 1]
     if (staticOAuthClientInfoArg.startsWith('@')) {
       const filePath = staticOAuthClientInfoArg.slice(1)
-      staticOAuthClientInfo = parseJsonWithEnvVars(await readFile(filePath, 'utf8'), 'static OAuth client information')
+      staticOAuthClientInfo = parseJsonWithEnvVars(await readTextFile(filePath), 'static OAuth client information')
       log(`Using static OAuth client information from file: ${filePath}`)
     } else {
       staticOAuthClientInfo = parseJsonWithEnvVars(staticOAuthClientInfoArg, 'static OAuth client information')

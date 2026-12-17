@@ -372,6 +372,40 @@ describe('Feature: Command Line Arguments Parsing', () => {
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
+  it('Scenario: Read files saved with a UTF-8 byte order mark', async () => {
+    // Given files as Windows PowerShell 5.1 writes them with `-Encoding UTF8` or `Out-File`
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-remote-bom-'))
+    const headerFile = path.join(dir, 'headers.txt')
+    const infoFile = path.join(dir, 'client-info.json')
+    const metadataFile = path.join(dir, 'client-metadata.json')
+    fs.writeFileSync(headerFile, '\uFEFFAuthorization: Bearer secret-token\r\nX-Tenant: acme\r\n')
+    fs.writeFileSync(infoFile, '\uFEFF' + JSON.stringify({ client_id: 'pinned', client_secret: 's3cret' }))
+    fs.writeFileSync(
+      metadataFile,
+      '\uFEFF' + JSON.stringify({ client_name: 'عميل mcp-remote', redirect_uris: ['http://localhost:3334/oauth/callback'] }),
+    )
+
+    // When the command line points at them
+    const result = await parseCommandLineArgs(
+      [
+        'https://example.remote/server',
+        '--header-file',
+        headerFile,
+        '--static-oauth-client-info',
+        `@${infoFile}`,
+        '--static-oauth-client-metadata',
+        `@${metadataFile}`,
+      ],
+      'usage',
+    )
+
+    // Then the first line of the header file keeps its name and the JSON files parse
+    expect(result.headers).toEqual({ Authorization: 'Bearer secret-token', 'X-Tenant': 'acme' })
+    expect(result.staticOAuthClientInfo).toEqual({ client_id: 'pinned', client_secret: 's3cret' })
+    expect(result.staticOAuthClientMetadata).toMatchObject({ client_name: 'عميل mcp-remote' })
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
   it('Scenario: A header file that cannot be read is fatal', async () => {
     // Carrying on would send the request unauthenticated and surface far from the real mistake
     await expect(parseCommandLineArgs(['https://example.remote/server', '--header-file', '/nope/missing.txt'], 'usage')).rejects.toThrow(
