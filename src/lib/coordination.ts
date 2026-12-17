@@ -4,8 +4,7 @@ import { OAuthTokensWithExpiresAtSchema } from './node-oauth-client-provider'
 import { AuthCodeResult } from './types'
 import { EventEmitter } from 'events'
 import { Agent } from 'undici'
-import { Server } from 'http'
-import express from 'express'
+import { createServer, Server } from 'http'
 import { log, debugLog, setupOAuthCallbackServerWithLongPoll, MCP_REMOTE_ID_PATH, DEFAULT_BIND_HOST, formatHostForUrl } from './utils'
 
 /** How long to wait on another instance's sign-in before reporting it is still pending. */
@@ -436,7 +435,7 @@ function unownedFlow(port: number): {
   skipBrowserAuth: boolean
 } {
   return {
-    server: express()
+    server: createServer((_req, res) => res.writeHead(404).end())
       .listen(0, '127.0.0.1')
       .on('error', () => {}),
     actualPort: port,

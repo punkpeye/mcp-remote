@@ -61,9 +61,8 @@ import {
   withHeaderCommand,
   type HeaderCommand,
 } from './header-command'
-import express from 'express'
 import { AddressInfo } from 'net'
-import { Server } from 'http'
+import { createServer, Server, ServerResponse } from 'http'
 import crypto from 'crypto'
 import fs from 'fs'
 import { readFile, rm } from 'fs/promises'
@@ -2624,8 +2623,14 @@ export async function connectToRemoteServer(
   }
 }
 
+function send(res: ServerResponse, status: number, body: string, contentType = 'text/html; charset=utf-8'): void {
+  res.statusCode = status
+  res.setHeader('Content-Type', contentType)
+  res.end(body)
+}
+
 /**
- * Sets up an Express server to handle OAuth callbacks
+ * Sets up an HTTP server to handle OAuth callbacks
  * @param options The server options
  * @returns A promise resolving to an object with the server, actualPort, authCode, and waitForAuthCode function
  */
@@ -2658,7 +2663,7 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
    */
   let authEverCompleted = false
 
-  const app = express()
+  const routes = new Map<string, (query: URLSearchParams, res: ServerResponse) => void>()
 
   // Create a promise to track when auth is completed
   let authCompletedResolve: (result: AuthCodeResult) => void
@@ -2667,25 +2672,25 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
   })
 
   // Long-polling endpoint
-  app.get(LONG_POLL_PATH, (req, res) => {
+  routes.set(LONG_POLL_PATH, (query, res) => {
     if (authEverCompleted) {
       // Auth already completed - just return 200 without the actual code
       // Secondary instances will read tokens from disk
       log('Auth already completed, returning 200')
-      res.status(200).send('Authentication completed')
+      send(res, 200, 'Authentication completed')
       return
     }
 
-    if (req.query.poll === 'false') {
+    if (query.get('poll') === 'false') {
       log('Client requested no long poll, responding with 202')
-      res.status(202).send('Authentication in progress')
+      send(res, 202, 'Authentication in progress')
       return
     }
 
     // Long poll - wait for up to 30 seconds
     const longPollTimeout = setTimeout(() => {
       log('Long poll timeout reached, responding with 202')
-      res.status(202).send('Authentication in progress')
+      send(res, 202, 'Authentication in progress')
     }, options.authTimeoutMs || 30000)
 
     // If auth completes while we're waiting, send the response immediately
@@ -2694,48 +2699,48 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
         clearTimeout(longPollTimeout)
         if (!res.headersSent) {
           log('Auth completed during long poll, responding with 200')
-          res.status(200).send('Authentication completed')
+          send(res, 200, 'Authentication completed')
         }
       })
       .catch(() => {
         clearTimeout(longPollTimeout)
         if (!res.headersSent) {
           log('Auth failed during long poll, responding with 500')
-          res.status(500).send('Authentication failed')
+          send(res, 500, 'Authentication failed')
         }
       })
   })
 
   // Lets an instance that lost the bind identify who holds the port. Without it, EADDRINUSE from
   // an unrelated process is indistinguishable from a sibling and every instance waits forever.
-  app.get(MCP_REMOTE_ID_PATH, (_req, res) => {
-    res.json({ mcpRemote: true, serverUrlHash: options.serverUrlHash })
+  routes.set(MCP_REMOTE_ID_PATH, (_query, res) => {
+    send(res, 200, JSON.stringify({ mcpRemote: true, serverUrlHash: options.serverUrlHash }), 'application/json; charset=utf-8')
   })
 
   // OAuth callback endpoint
-  app.get(options.path, (req, res) => {
-    res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
-    const code = req.query.code as string | undefined
-    const state = req.query.state as string | undefined
-    const iss = req.query.iss as string | undefined
-    const authorizationError = req.query.error as string | undefined
+  routes.set(options.path, (query, res) => {
+    res.setHeader('Cache-Control', 'no-store').setHeader('Referrer-Policy', 'no-referrer')
+    const code = query.get('code')
+    const state = query.get('state') ?? undefined
+    const iss = query.get('iss') ?? undefined
+    const authorizationError = query.get('error')
     if (authorizationError) {
-      const description = (req.query.error_description as string | undefined) ?? authorizationError
+      const description = query.get('error_description') ?? authorizationError
       log(`Authorization failed: ${authorizationError} - ${description}`)
       // error_description is attacker-controlled; send it as plain text so markup cannot execute
-      res
-        .status(400)
-        .type('text/plain')
-        .send(
-          options.authSuccessUrl
-            ? 'Authorization failed. You may close this window and return to the CLI.'
-            : `Authorization failed: ${description}\n\nYou may close this window and return to the CLI.`,
-        )
+      send(
+        res,
+        400,
+        options.authSuccessUrl
+          ? 'Authorization failed. You may close this window and return to the CLI.'
+          : `Authorization failed: ${description}\n\nYou may close this window and return to the CLI.`,
+        'text/plain; charset=utf-8',
+      )
       options.events.emit('auth-code-failed', new Error(`Authorization failed: ${authorizationError} - ${description}`))
       return
     }
     if (!code) {
-      res.status(400).send('Error: No authorization code received')
+      send(res, 400, 'Error: No authorization code received')
       return
     }
 
@@ -2744,7 +2749,7 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
       // The code arriving is not proof of authorization: wait for finishAuth to validate it and save tokens.
       const timeout = setTimeout(() => {
         if (!res.writableEnded && !res.destroyed) {
-          res.status(504).send('Authorization timed out. You may close this window and try again from the CLI.')
+          send(res, 504, 'Authorization timed out. You may close this window and try again from the CLI.')
         }
       }, options.authTimeoutMs ?? 30000)
       res.once('close', () => clearTimeout(timeout))
@@ -2758,8 +2763,8 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
           authCompletedResolve(received)
         }
         if (res.writableEnded || res.destroyed) return
-        if (success) res.status(303).set('Location', options.authSuccessUrl!).end()
-        else res.status(502).send('Authorization failed. You may close this window and try again from the CLI.')
+        if (success) res.writeHead(303, { Location: options.authSuccessUrl! }).end()
+        else send(res, 502, 'Authorization failed. You may close this window and try again from the CLI.')
       }
     } else {
       authEverCompleted = true
@@ -2774,7 +2779,10 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
     else unclaimedCodes.push(received)
 
     if (!options.authSuccessUrl)
-      res.send(`
+      send(
+        res,
+        200,
+        `
       Authorization successful!
       You may close this window and return to the CLI.
       <script>
@@ -2783,7 +2791,8 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
         // the user will see the message above.
         window.close();
       </script>
-    `)
+    `,
+      )
 
     // Notify main flow that auth code is available
     options.events.emit('auth-code-received', code, state)
@@ -2798,7 +2807,13 @@ export async function setupOAuthCallbackServerWithLongPoll(options: OAuthCallbac
   // the opposite of the loopback default. Keep the default for a caller that bypassed the parser.
   const bindHost = options.bindHost?.trim() ? options.bindHost : DEFAULT_BIND_HOST
   const { server, actualPort } = await new Promise<{ server: Server; actualPort: number }>((resolve, reject) => {
-    const httpServer = app.listen(options.port, bindHost)
+    const httpServer = createServer((req, res) => {
+      const url = req.url ?? '/'
+      const pathname = url.split('?', 1)[0]
+      const route = req.method === 'GET' ? routes.get(pathname) : undefined
+      if (route) route(new URLSearchParams(url.slice(pathname.length)), res)
+      else res.writeHead(404).end()
+    }).listen(options.port, bindHost)
 
     httpServer.once('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EADDRINUSE') {
@@ -3264,7 +3279,7 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     log(`Using callback hostname: ${host} (derived from --bind-host)`)
   }
 
-  // Parse callback path. It has to be a path Express can route and that does not shadow the
+  // Parse callback path. It has to be a path the callback server can route and that does not shadow the
   // long-poll endpoint the coordination protocol between concurrent instances relies on,
   // otherwise the authorization server redirects back to an endpoint that never resolves.
   let callbackPath = DEFAULT_CALLBACK_PATH

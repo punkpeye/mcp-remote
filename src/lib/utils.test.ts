@@ -251,7 +251,7 @@ describe('Feature: Command Line Arguments Parsing', () => {
   })
 
   it('Scenario: Ignore a callback path that is not rooted', async () => {
-    // Given a callback path Express cannot route back to the redirect URI we would advertise
+    // Given a callback path the callback server cannot route back to the redirect URI we would advertise
     const args = ['https://example.com/sse', '--callback-path', 'custom-callback']
 
     // When parsing the command line arguments
@@ -3013,7 +3013,7 @@ describe('setupOAuthCallbackServerWithLongPoll', () => {
 
   it('returns an authorization error as plain text, not HTML the browser would render', async () => {
     // error_description is attacker-controlled: a malicious authorization server can put markup
-    // in it. Express res.send(string) defaults to text/html, so without an explicit type the
+    // in it. The callback server defaults to text/html, so without an explicit type the
     // description would execute as script in the browser showing the callback page.
     const result = await setupOAuthCallbackServerWithLongPoll({
       port: 0,
