@@ -61,6 +61,7 @@ import {
   withHeaderCommand,
   type HeaderCommand,
 } from './header-command'
+import { loadInstructionsFile, withLocalInstructions } from './instructions'
 import { AddressInfo } from 'net'
 import { createServer, Server, ServerResponse } from 'http'
 import crypto from 'crypto'
@@ -734,6 +735,12 @@ export function mcpProxy({
         if ('error' in translated) return { jsonrpc: '2.0' as const, id: res.id, error: translated.error }
         res = { ...res, result: translated.result }
       }
+
+      // Where a server describes itself, and where `--instructions-file` adds to it: the handshake result,
+      // or the `server/discover` result a client speaking 2026-07-28 natively asks for instead. The
+      // proxy's own probe never gets here - its id is settled before the transformer sees it
+      const describesServer = req.method === 'initialize' || req.method === 'server/discover'
+      if (describesServer && res.result !== undefined) return { ...res, result: withLocalInstructions(res.result) }
 
       if (req.method !== 'tools/list') return res
       // Not every answer to tools/list carries a tool list: a JSON-RPC error response has no
@@ -3150,6 +3157,8 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     }
     i++
   }
+
+  await loadInstructionsFile(args, log)
 
   const serverUrl = args[0]
   const specifiedPort = args[1] ? parseInt(args[1]) : undefined

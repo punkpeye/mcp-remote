@@ -9,6 +9,7 @@ import {
   SERVER_INFO_META_KEY,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from '@modelcontextprotocol/client'
+import { withLocalInstructions } from './instructions'
 
 /**
  * Bridging a `2025-11-25`-era local client to a `2026-07-28` remote server.
@@ -180,12 +181,12 @@ export function synthesizeInitializeResult(discover: DiscoverResult, identity: L
   const advertised = discover._meta?.[SERVER_INFO_META_KEY] as { name?: string; version?: string } | undefined
   const serverInfo = advertised?.name ? advertised : { name: 'remote MCP server', version: FIRST_MODERN_PROTOCOL_VERSION }
 
-  return {
+  return withLocalInstructions({
     protocolVersion,
     capabilities: discover.capabilities ?? {},
     serverInfo,
     ...(discover.instructions ? { instructions: discover.instructions } : {}),
-  }
+  })
 }
 
 /**
