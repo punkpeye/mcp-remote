@@ -707,12 +707,14 @@ export function mcpProxy({
       if (request.method === 'tools/call' && request.params?.name) {
         const toolName = request.params.name
         if (!shouldIncludeTool(ignoredTools, toolName)) {
-          // Send error response back to client immediately
+          // Answer the way a server answers a tool it does not have. The spec makes an unknown tool a
+          // protocol error with -32602 (Invalid params); -32603 (Internal error) tells the client the
+          // server failed, when the tool was hidden on purpose by --ignore-tool
           const errorResponse = {
             jsonrpc: '2.0' as const,
             id: request.id,
             error: {
-              code: -32603,
+              code: -32602,
               message: `Tool "${toolName}" is not available`,
             },
           }
