@@ -251,7 +251,7 @@ describe('Feature: Command Line Arguments Parsing', () => {
   })
 
   it('Scenario: Ignore a callback path that is not rooted', async () => {
-    // Given a callback path Express cannot route back to the redirect URI we would advertise
+    // Given a callback path the callback server cannot route back to the redirect URI we would advertise
     const args = ['https://example.com/sse', '--callback-path', 'custom-callback']
 
     // When parsing the command line arguments
@@ -369,6 +369,40 @@ describe('Feature: Command Line Arguments Parsing', () => {
 
     // Then comments and blank lines are skipped, and values are trimmed as --header trims them
     expect(result.headers).toEqual({ Authorization: 'Bearer secret-token', 'X-Tenant': 'acme' })
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('Scenario: Read files saved with a UTF-8 byte order mark', async () => {
+    // Given files as Windows PowerShell 5.1 writes them with `-Encoding UTF8` or `Out-File`
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-remote-bom-'))
+    const headerFile = path.join(dir, 'headers.txt')
+    const infoFile = path.join(dir, 'client-info.json')
+    const metadataFile = path.join(dir, 'client-metadata.json')
+    fs.writeFileSync(headerFile, '\uFEFFAuthorization: Bearer secret-token\r\nX-Tenant: acme\r\n')
+    fs.writeFileSync(infoFile, '\uFEFF' + JSON.stringify({ client_id: 'pinned', client_secret: 's3cret' }))
+    fs.writeFileSync(
+      metadataFile,
+      '\uFEFF' + JSON.stringify({ client_name: 'عميل mcp-remote', redirect_uris: ['http://localhost:3334/oauth/callback'] }),
+    )
+
+    // When the command line points at them
+    const result = await parseCommandLineArgs(
+      [
+        'https://example.remote/server',
+        '--header-file',
+        headerFile,
+        '--static-oauth-client-info',
+        `@${infoFile}`,
+        '--static-oauth-client-metadata',
+        `@${metadataFile}`,
+      ],
+      'usage',
+    )
+
+    // Then the first line of the header file keeps its name and the JSON files parse
+    expect(result.headers).toEqual({ Authorization: 'Bearer secret-token', 'X-Tenant': 'acme' })
+    expect(result.staticOAuthClientInfo).toEqual({ client_id: 'pinned', client_secret: 's3cret' })
+    expect(result.staticOAuthClientMetadata).toMatchObject({ client_name: 'عميل mcp-remote' })
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
@@ -2073,7 +2107,8 @@ describe('Feature: MCP Proxy', () => {
         jsonrpc: '2.0',
         id: '3',
         error: expect.objectContaining({
-          code: expect.any(Number),
+          // -32602 is what the spec gives for an unknown tool; -32603 would read as a server failure
+          code: -32602,
           message: expect.stringContaining('Tool "deleteTask" is not available'),
         }),
       }),
@@ -2978,7 +3013,7 @@ describe('setupOAuthCallbackServerWithLongPoll', () => {
 
   it('returns an authorization error as plain text, not HTML the browser would render', async () => {
     // error_description is attacker-controlled: a malicious authorization server can put markup
-    // in it. Express res.send(string) defaults to text/html, so without an explicit type the
+    // in it. The callback server defaults to text/html, so without an explicit type the
     // description would execute as script in the browser showing the callback page.
     const result = await setupOAuthCallbackServerWithLongPoll({
       port: 0,

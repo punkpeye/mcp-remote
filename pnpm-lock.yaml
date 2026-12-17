@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      express:
-        specifier: ^4.22.3
-        version: 4.22.3
       open:
         specifier: ^10.1.0
         version: 10.1.0
@@ -36,6 +33,9 @@ importers:
       '@types/node':
         specifier: ^22.13.10
         version: 22.13.10
+      express:
+        specifier: ^4.22.3
+        version: 4.22.3
       husky:
         specifier: 9.1.7
         version: 9.1.7
