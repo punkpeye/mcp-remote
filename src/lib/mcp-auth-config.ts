@@ -343,18 +343,40 @@ function processIsAlive(pid: number): boolean {
 }
 
 /**
+ * Creates a file with its content already in it, failing with EEXIST if there is one by that name.
+ *
+ * Creating it with `wx` and writing it are two steps, and an instance that looks in between finds
+ * an empty file. In a lease that passes for an abandoned one, so it would delete what its owner has
+ * only just taken, and both would hold it (issue #427).
+ */
+async function createWholeFile(filePath: string, content: string): Promise<void> {
+  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(tempPath, content, { encoding: 'utf-8', mode: 0o600 })
+    await fs.link(tempPath, filePath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error
+    // A filesystem without hard links: the two steps are the best it can do
+    await fs.writeFile(filePath, content, { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
+  } finally {
+    await fs.unlink(tempPath).catch(() => {})
+  }
+}
+
+/**
  * Takes a lease on a filename, naming this process as its owner.
  *
- * The claim itself is one `O_CREAT|O_EXCL` write, so the kernel picks the winner and no two
+ * The claim itself is one {@link createWholeFile} call, so the kernel picks the winner and no two
  * instances can create the same file. What a file cannot do is release itself when its owner
  * dies, so the lease also records a pid and a timestamp: an owner that no longer exists is gone
  * for good and its lease is taken immediately, and one that exists but has held the lease past
  * `maxAgeMs` is treated the same way, since a wedged instance would otherwise block every other
  * one forever.
  *
- * Clearing an abandoned lease is not atomic on its own - two challengers can each delete what
- * they found and each create their own - so a claim is only trusted once the file is read back
- * and still carries the nonce this call wrote.
+ * Clearing an abandoned lease is not atomic on its own - a slow challenger can get to it after a
+ * faster one has put its own lease there - so only the lease that was judged is deleted (see
+ * {@link deleteJsonFileIf}), and a claim is only trusted once the file is read back and still
+ * carries the nonce this call wrote.
  *
  * @param serverUrlHash The hash of the server URL
  * @param filename The name of the lease file
@@ -371,8 +393,8 @@ export async function acquireConfigLease(serverUrlHash: string, filename: string
   for (const attempt of [0, 1]) {
     try {
       const lease = { pid: process.pid, nonce, at: Date.now() }
-      await fs.writeFile(filePath, JSON.stringify(lease, null, 2), { encoding: 'utf-8', mode: 0o600, flag: 'wx' })
-      return (await readLeaseFile(serverUrlHash, filename))?.nonce === nonce ? nonce : undefined
+      await createWholeFile(filePath, JSON.stringify(lease, null, 2))
+      return (await readBackLease(serverUrlHash, filename))?.nonce === nonce ? nonce : undefined
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) return undefined
 
@@ -381,8 +403,23 @@ export async function acquireConfigLease(serverUrlHash: string, filename: string
 
       // Abandoned, or unreadable and so of no use to whoever wrote it either
       debugLog('Clearing an abandoned lease', { filename, heldBy: held?.pid })
-      await fs.unlink(filePath).catch(() => {})
+      await deleteJsonFileIf(serverUrlHash, filename, ConfigLeaseSchema, (lease) => lease?.nonce === held?.nonce)
     }
+  }
+  return undefined
+}
+
+/**
+ * Reads back a lease that was just taken.
+ *
+ * A challenger clearing the abandoned one may have set this one aside instead, and puts it back once
+ * it sees which it is. Giving up in between would leave a live lease nobody knows they hold.
+ */
+async function readBackLease(serverUrlHash: string, filename: string): Promise<z.infer<typeof ConfigLeaseSchema> | undefined> {
+  for (let look = 0; look < 5; look++) {
+    const lease = await readLeaseFile(serverUrlHash, filename)
+    if (lease) return lease
+    await new Promise((resolve) => setTimeout(resolve, 20))
   }
   return undefined
 }
