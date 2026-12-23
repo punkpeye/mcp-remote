@@ -231,6 +231,51 @@ describe('Feature: Leasing a filename to one instance at a time', () => {
     expect((await leaseOnDisk()).pid).toBe(process.pid)
   })
 
+  it('Scenario: A challenger slow to clear a dead lease leaves the one that replaced it alone', async () => {
+    await writeLease({ pid: DEAD_PID, nonce: 'theirs', at: Date.now() })
+    const leasePath = getConfigFilePath(hash, filename)
+    let faster: Promise<string | undefined> | undefined
+
+    // Both judged the same lease abandoned, and the faster one is done before the slower one clears it
+    for (const op of ['unlink', 'rename'] as const) {
+      const clear = fs[op] as (...args: unknown[]) => Promise<void>
+      vi.spyOn(fs, op).mockImplementation(async (...args: unknown[]) => {
+        if (args[0] === leasePath && !faster) {
+          faster = acquireConfigLease(hash, filename, TTL)
+          await faster
+        }
+        return clear(...args)
+      })
+    }
+
+    try {
+      const slower = await acquireConfigLease(hash, filename, TTL)
+
+      expect(slower).toBeUndefined()
+      expect((await leaseOnDisk()).nonce).toBe(await faster)
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('Scenario: A lease set aside by mistake is still held once it is put back', async () => {
+    const { link } = fs
+    vi.spyOn(fs, 'link').mockImplementationOnce(async (from, to) => {
+      await link(from, to)
+      await fs.rename(to, `${to}.aside`)
+      setTimeout(() => void fs.rename(`${to}.aside`, to), 10)
+    })
+
+    try {
+      const nonce = await acquireConfigLease(hash, filename, TTL)
+
+      expect(nonce).toBeTruthy()
+      expect((await leaseOnDisk()).nonce).toBe(nonce)
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
   it('Scenario: A live owner that has run past its deadline stops holding everyone up', async () => {
     await writeLease({ pid: process.pid, nonce: 'theirs', at: Date.now() - TTL - 1 })
 

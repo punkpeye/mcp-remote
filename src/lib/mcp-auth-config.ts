@@ -373,9 +373,10 @@ async function createWholeFile(filePath: string, content: string): Promise<void>
  * `maxAgeMs` is treated the same way, since a wedged instance would otherwise block every other
  * one forever.
  *
- * Clearing an abandoned lease is not atomic on its own - two challengers can each delete what
- * they found and each create their own - so a claim is only trusted once the file is read back
- * and still carries the nonce this call wrote.
+ * Clearing an abandoned lease is not atomic on its own - a slow challenger can get to it after a
+ * faster one has put its own lease there - so only the lease that was judged is deleted (see
+ * {@link deleteJsonFileIf}), and a claim is only trusted once the file is read back and still
+ * carries the nonce this call wrote.
  *
  * @param serverUrlHash The hash of the server URL
  * @param filename The name of the lease file
@@ -393,7 +394,7 @@ export async function acquireConfigLease(serverUrlHash: string, filename: string
     try {
       const lease = { pid: process.pid, nonce, at: Date.now() }
       await createWholeFile(filePath, JSON.stringify(lease, null, 2))
-      return (await readLeaseFile(serverUrlHash, filename))?.nonce === nonce ? nonce : undefined
+      return (await readBackLease(serverUrlHash, filename))?.nonce === nonce ? nonce : undefined
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || attempt > 0) return undefined
 
@@ -402,8 +403,23 @@ export async function acquireConfigLease(serverUrlHash: string, filename: string
 
       // Abandoned, or unreadable and so of no use to whoever wrote it either
       debugLog('Clearing an abandoned lease', { filename, heldBy: held?.pid })
-      await fs.unlink(filePath).catch(() => {})
+      await deleteJsonFileIf(serverUrlHash, filename, ConfigLeaseSchema, (lease) => lease?.nonce === held?.nonce)
     }
+  }
+  return undefined
+}
+
+/**
+ * Reads back a lease that was just taken.
+ *
+ * A challenger clearing the abandoned one may have set this one aside instead, and puts it back once
+ * it sees which it is. Giving up in between would leave a live lease nobody knows they hold.
+ */
+async function readBackLease(serverUrlHash: string, filename: string): Promise<z.infer<typeof ConfigLeaseSchema> | undefined> {
+  for (let look = 0; look < 5; look++) {
+    const lease = await readLeaseFile(serverUrlHash, filename)
+    if (lease) return lease
+    await new Promise((resolve) => setTimeout(resolve, 20))
   }
   return undefined
 }
