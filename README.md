@@ -616,8 +616,10 @@ Point mcp-remote at your document with `--client-metadata-url`:
 npx mcp-remote https://example.remote/server --client-metadata-url https://client.example.com/.well-known/oauth-client-metadata
 ```
 
-The URL must use HTTPS and have a path — a bare origin is rejected. If the server does not advertise
-support, mcp-remote registers dynamically as usual, so the flag is safe to leave in place.
+The URL must use HTTPS and have a path — a bare origin is rejected. As the Client ID Metadata
+Document draft requires, it must not contain a username or password (`user:pass@`), a fragment (`#...`) or
+`.`/`..` path segments. If the server does not advertise support, mcp-remote registers dynamically
+as usual, so the flag is safe to leave in place.
 
 The document you host has to list the `redirect_uri` mcp-remote will send, which contains the OAuth
 callback port. Passing this flag makes that port strict: mcp-remote uses the port derived from the

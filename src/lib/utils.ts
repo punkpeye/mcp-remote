@@ -2931,11 +2931,22 @@ async function invalidateMismatchedClientRegistration(
  * rejected URL there surfaces long after the flag was typed, so the same rule is applied while
  * the arguments are still being read and the user can be told which one was wrong. The root path
  * is excluded because a client id has to be distinguishable from the origin that serves it.
+ *
+ * The MCP spec (2025-11-25, basic/authorization) also says an implementation supporting these
+ * documents MUST follow the Client ID Metadata Document draft, whose section 3 adds three rules
+ * the SDK does not check: no username or password, no fragment, and no single- or double-dot path
+ * segments. The client id is sent as typed in the authorization request, so a password in it
+ * would travel in the sign-in URL. `new URL()` drops an empty `#` and resolves dot segments away,
+ * so those two are looked for in the text as typed.
  */
 function isClientMetadataUrl(value: string): boolean {
   try {
     const url = new URL(value)
-    return url.protocol === 'https:' && url.pathname !== '/'
+    const typedPath = value.split(/[?#]/)[0].replace(/^https:\/\/[^/\\]*/i, '')
+    const dotSegment = typedPath.split(/[/\\]/).some((segment) => /^(\.|%2e){1,2}$/i.test(segment))
+    return (
+      url.protocol === 'https:' && url.pathname !== '/' && url.username === '' && url.password === '' && !value.includes('#') && !dotSegment
+    )
   } catch {
     return false
   }
@@ -3372,7 +3383,10 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
       clientMetadataUrl = value
       log(`Using client metadata document: ${value}`)
     } else {
-      log(`Warning: Ignoring invalid client metadata URL: ${value}. It must be an HTTPS URL with a path.`)
+      // Not repeated back: a password in it is one reason to refuse it, and hosts keep this output in a log
+      log(
+        `Warning: Ignoring invalid --client-metadata-url value. It must be an HTTPS URL with a path, and no username, password, fragment or "." and ".." segments.`,
+      )
     }
   }
 

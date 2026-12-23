@@ -137,13 +137,30 @@ describe('Feature: Command Line Arguments Parsing', () => {
 
   it('Scenario: Ignore a client metadata URL an authorization server would reject', async () => {
     // Given URLs failing the two rules SEP-991 imposes: HTTPS, and a path to distinguish
-    // the client id from the origin serving it
-    for (const url of ['http://example.com/client-metadata', 'https://example.com/', 'https://example.com', 'not-a-url']) {
+    // the client id from the origin serving it, or a rule of the Client ID Metadata Document
+    // draft (section 3): no credentials, no fragment, no dot segments
+    const logged: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => void logged.push(a.join(' ')))
+    for (const url of [
+      'http://example.com/client-metadata',
+      'https://example.com/',
+      'https://example.com',
+      'not-a-url',
+      'https://user:secret@example.com/client-metadata',
+      'https://example.com/client-metadata#main',
+      'https://example.com/a/../client-metadata',
+      'https://example.com/./client-metadata',
+    ]) {
       const result = await parseCommandLineArgs(['https://example.com/sse', '--client-metadata-url', url], 'test usage')
 
       // Then it is dropped here, rather than thrown from inside the sign-in
       expect(result.clientMetadataUrl).toBeUndefined()
     }
+    spy.mockRestore()
+
+    // And the warning does not put the password in the host's log
+    expect(logged.filter((line) => line.includes('--client-metadata-url'))).toHaveLength(8)
+    expect(logged.join('\n')).not.toContain('secret')
   })
 
   it('Scenario: Register dynamically when no client metadata URL is given', async () => {
