@@ -164,6 +164,56 @@ describe('Feature: Leasing a filename to one instance at a time', () => {
     expect((await leaseOnDisk()).nonce).toBe(claims.find(Boolean))
   })
 
+  it('Scenario: A lease caught while it is being written is not mistaken for an abandoned one', async () => {
+    const { unlink } = fs
+    let rival: Promise<string | undefined> | undefined
+    let ownerDone = () => {}
+    const ownerFinished = new Promise<void>((resolve) => (ownerDone = resolve))
+    let rivalClearing = () => {}
+    const rivalAboutToClear = new Promise<void>((resolve) => (rivalClearing = resolve))
+
+    // The owner's file exists but is still empty when the rival comes for the same lease
+    vi.spyOn(fs, 'writeFile').mockImplementationOnce(async (file, data, options) => {
+      const { flag, mode } = options as { flag?: string; mode: number }
+      const handle = await fs.open(file as string, flag ?? 'w', mode)
+      rival = acquireConfigLease(hash, filename, TTL)
+      await Promise.race([rival, rivalAboutToClear])
+      await handle.writeFile(data as string)
+      await handle.close()
+    })
+    // If the rival decides to clear what it found, it only gets to it once the owner has its answer
+    vi.spyOn(fs, 'unlink').mockImplementation(async (file) => {
+      if (file === getConfigFilePath(hash, filename)) {
+        rivalClearing()
+        await ownerFinished
+      }
+      return unlink(file)
+    })
+
+    try {
+      const owner = await acquireConfigLease(hash, filename, TTL)
+      ownerDone()
+
+      expect([owner, await rival].filter(Boolean)).toHaveLength(1)
+      expect(await fs.readdir(getConfigDir())).toEqual([path.basename(getConfigFilePath(hash, filename))])
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('Scenario: A filesystem without hard links still leases to one instance', async () => {
+    const link = vi.spyOn(fs, 'link').mockRejectedValue(Object.assign(new Error('not supported'), { code: 'ENOTSUP' }))
+
+    try {
+      const nonce = await acquireConfigLease(hash, filename, TTL)
+      expect(nonce).toBeTruthy()
+      expect((await leaseOnDisk()).nonce).toBe(nonce)
+      expect(await acquireConfigLease(hash, filename, TTL)).toBeUndefined()
+    } finally {
+      link.mockRestore()
+    }
+  })
+
   it('Scenario: An instance that is still working keeps its lease', async () => {
     expect(await acquireConfigLease(hash, filename, TTL)).toBeTruthy()
 
