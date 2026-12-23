@@ -3383,8 +3383,9 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
       clientMetadataUrl = value
       log(`Using client metadata document: ${value}`)
     } else {
+      // Not repeated back: a password in it is one reason to refuse it, and hosts keep this output in a log
       log(
-        `Warning: Ignoring invalid client metadata URL: ${value}. It must be an HTTPS URL with a path, and no username, password, fragment or "." and ".." segments.`,
+        `Warning: Ignoring invalid --client-metadata-url value. It must be an HTTPS URL with a path, and no username, password, fragment or "." and ".." segments.`,
       )
     }
   }
