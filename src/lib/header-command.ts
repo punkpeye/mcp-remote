@@ -197,7 +197,7 @@ function applyCommandHeaders(
 }
 
 /** Whether a request body can be sent a second time. A stream is consumed by the first attempt. */
-function isReplayable(body: RequestInit['body'] | undefined): boolean {
+export function isReplayable(body: RequestInit['body'] | undefined): boolean {
   if (body === undefined || body === null) return true
   const stream = body as { getReader?: unknown; [Symbol.asyncIterator]?: unknown }
   return typeof stream.getReader !== 'function' && typeof stream[Symbol.asyncIterator] !== 'function'
