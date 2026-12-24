@@ -17,10 +17,7 @@ type ServerOptions = {
 }
 
 /** A streamable HTTP server that opens a session on `initialize`, as most do, and records every DELETE. */
-const sessionServer = ({
-  sessionId = 'session-1',
-  answerDelete = async () => new Response(null, { status: 200 }),
-}: ServerOptions = {}) => {
+const sessionServer = ({ sessionId = 'session-1', answerDelete = async () => new Response(null, { status: 200 }) }: ServerOptions = {}) => {
   const deletions: Deletion[] = []
   const fetch = (async (input, init) => {
     const request = new Request(input, init)
