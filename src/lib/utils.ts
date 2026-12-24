@@ -478,6 +478,14 @@ const SUBSCRIPTION_REOPEN_LIMIT = 5
  */
 const SUBSCRIPTION_HELD_OPEN_MS = 30_000
 
+/**
+ * How long a closing proxy waits for the server to acknowledge the end of its session.
+ *
+ * The host has already hung up by then. The TypeScript and Python SDK clients give a server two
+ * seconds to exit after closing its stdin before they send SIGTERM, so this ends inside that.
+ */
+const SESSION_TERMINATION_TIMEOUT_MS = 1_500
+
 /** A timer that never keeps the process alive on its own. */
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => {
@@ -984,7 +992,7 @@ export function mcpProxy({
     }
 
     debugLog('Local transport closed, closing remote transport')
-    transportToServer.close().catch(onServerError)
+    closeRemoteTransport(transportToServer).catch(onServerError)
   }
 
   transportToServer.onclose = () => {
@@ -1862,8 +1870,10 @@ export function mcpProxy({
         return
       }
 
-      // Re-initializing in response to a failed initialize would loop
-      if (!isSessionExpired(error as Error) || message.method === 'initialize') {
+      // Re-initializing in response to a failed initialize would loop. And a session that is gone
+      // because this proxy is closing - its DELETE is on the way - is not one to open again: nobody
+      // would ever end the new one.
+      if (!isSessionExpired(error as Error) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
         onServerError(error as Error)
         replyWithError(message, error as Error)
         return
@@ -3675,6 +3685,42 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     bindHost,
     noOAuth,
   }
+}
+
+/** The close already under way for each remote transport, so every caller waits on the same one. */
+const remoteTransportsClosing = new WeakMap<Transport, Promise<void>>()
+
+/**
+ * Closes the transport to the remote server, ending its session there first.
+ *
+ * `close()` on its own only drops the connection. A Streamable HTTP server is never told, so the
+ * session - and any request still running in it - lives on until the server gets round to expiring
+ * it. The spec has a client that is done with a session send a DELETE for it, which is what
+ * `terminateSession()` does; a server that does not allow that answers 405, which is fine. One that
+ * does not answer at all is given {@link SESSION_TERMINATION_TIMEOUT_MS}, then the transport is
+ * closed anyway, which also abandons the DELETE.
+ *
+ * Both `mcpProxy`, when the client's side closes, and the process's shutdown call this, in either
+ * order and usually in the same tick. They share one close, so the exit waits for the DELETE that
+ * is already on its way instead of aborting it.
+ */
+export function closeRemoteTransport(transport: Transport): Promise<void> {
+  let closing = remoteTransportsClosing.get(transport)
+  if (!closing) {
+    closing = (async () => {
+      // Only the Streamable HTTP transport has a session to end; SSE ends with its stream
+      const sessionful = transport as Transport & { terminateSession?: () => Promise<void> }
+      if (sessionful.sessionId && sessionful.terminateSession) {
+        await Promise.race([
+          sessionful.terminateSession().catch((error) => debugLog('Could not end the remote session', error)),
+          sleep(SESSION_TERMINATION_TIMEOUT_MS),
+        ])
+      }
+      await transport.close()
+    })()
+    remoteTransportsClosing.set(transport, closing)
+  }
+  return closing
 }
 
 /**

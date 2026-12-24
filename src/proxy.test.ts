@@ -56,6 +56,7 @@ vi.mock('./lib/utils', () => ({
     bindHost: '0.0.0.0',
     ...mocked.cliFlags,
   })),
+  closeRemoteTransport: vi.fn(),
   connectToRemoteServer: vi.fn(async () => mocked.remoteTransport),
   discoverOAuthServerInfo: vi.fn().mockResolvedValue({ authorizationServerUrl: 'https://issuer.example.com' }),
   mcpProxy: vi.fn((options: { reauthorize: () => Promise<void> }) => {
