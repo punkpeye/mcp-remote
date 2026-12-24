@@ -19,7 +19,7 @@ type ServerOptions = {
 /** A streamable HTTP server that opens a session on `initialize`, as most do, and records every DELETE. */
 const sessionServer = ({ sessionId = 'session-1', answerDelete = async () => new Response(null, { status: 200 }) }: ServerOptions = {}) => {
   const deletions: Deletion[] = []
-  const fetch = (async (input, init) => {
+  const serverFetch = (async (input, init) => {
     const request = new Request(input, init)
     if (request.method === 'DELETE') {
       const deletion: Deletion = { sessionId: request.headers.get('mcp-session-id'), answered: false, abandoned: false }
@@ -43,7 +43,7 @@ const sessionServer = ({ sessionId = 'session-1', answerDelete = async () => new
       headers: { 'content-type': 'application/json', ...(sessionId ? { 'mcp-session-id': sessionId } : {}) },
     })
   }) as typeof fetch
-  return { fetch, deletions }
+  return { fetch: serverFetch, deletions }
 }
 
 /** A DELETE the server never answers; it only ends when the client abandons it. */
