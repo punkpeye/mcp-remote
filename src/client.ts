@@ -24,6 +24,7 @@ import {
   TransportStrategy,
   discoverOAuthServerInfo,
   headersWithHeaderCommand,
+  fetchWithNegotiate,
 } from './lib/utils'
 import { StaticOAuthClientInformationFull, StaticOAuthClientMetadata } from './lib/types'
 import { createLazyAuthCoordinator, hasUsableTokens, serverIssuesAuthChallenge } from './lib/coordination'
@@ -174,7 +175,7 @@ async function runClient(
   if (
     !useDeviceCode &&
     !(await hasUsableTokens(serverUrlHash)) &&
-    (await serverIssuesAuthChallenge(serverUrl, headersWithHeaderCommand(headers)))
+    (await serverIssuesAuthChallenge(serverUrl, headersWithHeaderCommand(headers), fetchWithNegotiate(serverUrl)))
   ) {
     await authInitializer()
   }

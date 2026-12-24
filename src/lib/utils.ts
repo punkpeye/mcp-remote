@@ -62,6 +62,7 @@ import {
   type HeaderCommand,
 } from './header-command'
 import { loadInstructionsFile, withLocalInstructions } from './instructions'
+import { loadKerberosTokenSource, servicePrincipalName, withNegotiate, type NegotiateTokenSource } from './negotiate'
 import { AddressInfo } from 'net'
 import { createServer, Server, ServerResponse } from 'http'
 import crypto from 'crypto'
@@ -273,10 +274,13 @@ let OAUTH_DISABLED = false
 /** The headers from `--header-command`, when one was given. See `header-command.ts`. */
 let HEADER_COMMAND: HeaderCommand | undefined
 
+/** Where `--negotiate` gets its Kerberos tokens, when it was given. See `negotiate.ts`. */
+let NEGOTIATE: NegotiateTokenSource | undefined
+
 /** What a 401 becomes under `--no-oauth`, naming the flags that decide what was sent. */
 const NO_OAUTH_UNAUTHORIZED =
   'The remote server answered 401 Unauthorized, and --no-oauth is set, so no sign-in was started. ' +
-  'Check the credentials sent with --header, --header-file or --header-command.'
+  'Check the credentials sent with --header, --header-file, --header-command or --negotiate.'
 
 /** Whether an error is the server refusing the request's credentials. */
 function isUnauthorizedResponse(error: unknown): boolean {
@@ -294,6 +298,20 @@ export function headersWithHeaderCommand(headers: Record<string, string>): Recor
 /** Applies `--header-command` to a fetch bound for the MCP server, or returns it as it is. */
 function withConfiguredHeaderCommand(fetchFn: FetchLike, serverUrl: string, staticHeaders: Record<string, string>): FetchLike {
   return HEADER_COMMAND ? withHeaderCommand(fetchFn, HEADER_COMMAND, { serverUrl, staticHeaders, log }) : fetchFn
+}
+
+/** Applies `--negotiate` to a fetch bound for the MCP server, or returns it as it is. */
+function withConfiguredNegotiate(fetchFn: FetchLike, serverUrl: string): FetchLike {
+  return NEGOTIATE ? withNegotiate(fetchFn, NEGOTIATE, { serverUrl, log }) : fetchFn
+}
+
+/**
+ * The global fetch with `--negotiate` applied, for probes made outside the transports, so a server
+ * that a Kerberos ticket satisfies is not mistaken for one that wants an OAuth sign-in.
+ */
+export function fetchWithNegotiate(serverUrl: string): typeof globalThis.fetch {
+  const plain = globalThis.fetch
+  return NEGOTIATE ? (withConfiguredNegotiate(plain as unknown as FetchLike, serverUrl) as unknown as typeof globalThis.fetch) : plain
 }
 
 function cookieHeaderFor(url: string | URL): string | undefined {
@@ -2298,11 +2316,14 @@ export async function connectToRemoteServer(
   // The SDK redeems refresh tokens through the transport's fetch too, after a 401, and the provider
   // holds those to one use per host - see `coordinateTokenRequests`. The event stream's fetch goes
   // the same way, so a 401 on the stream counts as a refused token like any other.
-  const transportFetch = coordinatedFetch(authProvider, withConfiguredHeaderCommand(fetchWithMcpHeaders, serverUrl, headers))
+  const transportFetch = coordinatedFetch(
+    authProvider,
+    withConfiguredHeaderCommand(withConfiguredNegotiate(fetchWithMcpHeaders, serverUrl), serverUrl, headers),
+  )
   // The casts bridge types only, as for `fetchWithMcpHeaders`
   const eventStreamFetch = coordinatedFetch(
     authProvider,
-    withConfiguredHeaderCommand(fetch as unknown as FetchLike, serverUrl, headers),
+    withConfiguredHeaderCommand(withConfiguredNegotiate(fetch as unknown as FetchLike, serverUrl), serverUrl, headers),
   ) as unknown as typeof fetch
   // Every transport below runs the SDK's discovery - on a 401, and again in finishAuth - so each
   // one has to be told; a transport left out would still reject the metadata the others accepted.
@@ -3588,6 +3609,12 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     headers[key] = substituteEnvVars(value, `header '${key}'`)
   }
 
+  // Before the command runs, so a configuration that cannot work does not get as far as running it
+  const negotiate = args.includes('--negotiate')
+  if (negotiate && headerCommand !== undefined) {
+    throw new Error('--negotiate cannot be combined with --header-command; both supply the credential')
+  }
+
   // Run once now, so a command that cannot produce credentials stops the start rather than
   // surfacing as a refused request later. Its headers stay out of `headers`: they change on every
   // run, and `headers` is part of the hash that keys the credential cache and the callback port.
@@ -3599,6 +3626,12 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
   } else {
     HEADER_COMMAND = undefined
   }
+
+  // Loaded now, so a missing `kerberos` package stops the start. No ticket is asked for until the
+  // server offers Negotiate: one asked for here could only be wasted, or fail for a server that
+  // never wanted it.
+  NEGOTIATE = negotiate ? await loadKerberosTokenSource() : undefined
+  if (negotiate) log(`Answering a Negotiate challenge with a Kerberos ticket for ${servicePrincipalName(serverUrl)}`)
 
   // Calculate hash with all parsed parameters for cache isolation
   const serverUrlHash = getServerUrlHash(

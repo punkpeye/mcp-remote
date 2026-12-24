@@ -203,10 +203,16 @@ async function portHeldBySiblingFor(port: number, serverUrlHash: string, bindHos
  *
  * The `--header` values ride along, so a redirect is followed only within the server's own origin,
  * as the transport does when it connects. Anywhere else is not the server those were set for.
+ *
+ * @param fetchFn The fetch to probe with: under `--negotiate`, one that answers a Negotiate challenge
  */
-export async function serverIssuesAuthChallenge(serverUrl: string, headers: Record<string, string> = {}): Promise<boolean> {
+export async function serverIssuesAuthChallenge(
+  serverUrl: string,
+  headers: Record<string, string> = {},
+  fetchFn: typeof fetch = fetch,
+): Promise<boolean> {
   try {
-    const response = await fetchWithinOrigin(fetch)(serverUrl, {
+    const response = await fetchWithinOrigin(fetchFn)(serverUrl, {
       method: 'GET',
       headers: { ...headers, accept: 'application/json, text/event-stream' },
       signal: AbortSignal.timeout(5000),
