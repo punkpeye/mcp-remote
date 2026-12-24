@@ -14,11 +14,18 @@ type ServerOptions = {
   sessionId?: string | null
   /** Decides when, and whether, a DELETE is answered. Handed the request's signal. */
   answerDelete?: (signal?: AbortSignal | null) => Promise<Response>
+  /** Answers a request other than `initialize` in its own way, or leaves it to the default when it returns nothing. */
+  answerRequest?: (message: Rpc) => Promise<Response | undefined>
 }
 
-/** A streamable HTTP server that opens a session on `initialize`, as most do, and records every DELETE. */
-const sessionServer = ({ sessionId = 'session-1', answerDelete = async () => new Response(null, { status: 200 }) }: ServerOptions = {}) => {
+/** A streamable HTTP server that opens a session on `initialize`, as most do, and records every handshake and DELETE. */
+const sessionServer = ({
+  sessionId = 'session-1',
+  answerDelete = async () => new Response(null, { status: 200 }),
+  answerRequest = async () => undefined,
+}: ServerOptions = {}) => {
   const deletions: Deletion[] = []
+  const handshakes: Rpc[] = []
   const serverFetch = (async (input, init) => {
     const request = new Request(input, init)
     if (request.method === 'DELETE') {
@@ -34,6 +41,12 @@ const sessionServer = ({ sessionId = 'session-1', answerDelete = async () => new
     if (request.method !== 'POST') return new Response(null, { status: 405 })
     const message = (await request.json()) as Rpc
     if (message.id === undefined) return new Response(null, { status: 202 })
+    if (message.method === 'initialize') {
+      handshakes.push(message)
+    } else {
+      const answer = await answerRequest(message)
+      if (answer) return answer
+    }
     const result =
       message.method === 'initialize'
         ? { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'sessions', version: '1.0.0' } }
@@ -43,7 +56,7 @@ const sessionServer = ({ sessionId = 'session-1', answerDelete = async () => new
       headers: { 'content-type': 'application/json', ...(sessionId ? { 'mcp-session-id': sessionId } : {}) },
     })
   }) as typeof fetch
-  return { fetch: serverFetch, deletions }
+  return { fetch: serverFetch, deletions, handshakes }
 }
 
 /** A DELETE the server never answers; it only ends when the client abandons it. */
@@ -134,12 +147,43 @@ describe('Feature: Ending the remote session when the client goes away', () => {
     const closing = closeRemoteTransport(transport).then(() => (closed = true))
     await vi.advanceTimersByTimeAsync(1_000)
     expect(closed).toBe(false)
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(500)
     await closing
 
     // Then it gives up on the DELETE after a bounded wait and closes the transport anyway
     expect(closed).toBe(true)
     expect(server.deletions).toEqual([{ sessionId: 'session-1', answered: false, abandoned: true }])
+  })
+
+  it('Scenario: a request refused because the session has just ended does not open another', async () => {
+    // Given a client request still open on the server when the host goes away, which the server
+    // refuses with a 404 once the session is deleted - before the DELETE itself is answered
+    let refuse!: () => void
+    const deleted = new Promise<void>((resolve) => (refuse = resolve))
+    const server = sessionServer({
+      answerDelete: async () => {
+        refuse()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        return new Response(null, { status: 200 })
+      },
+      answerRequest: async () => {
+        await deleted
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    await connect(server)
+    clientTransport.onmessage!({ jsonrpc: '2.0', id: 2, method: 'tools/list' } as never)
+
+    // When the host goes away and the process shuts down
+    hostGoesAway()
+    await closeRemoteTransport(transport)
+
+    // Then the proxy does not take the 404 for an expired session and open a new one nobody would end
+    expect(server.handshakes).toHaveLength(1)
+    expect(server.deletions).toEqual([{ sessionId: 'session-1', answered: true, abandoned: false }])
   })
 
   it('Scenario: a server that keeps no sessions is sent no DELETE', async () => {

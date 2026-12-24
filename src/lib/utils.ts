@@ -1870,8 +1870,10 @@ export function mcpProxy({
         return
       }
 
-      // Re-initializing in response to a failed initialize would loop
-      if (!isSessionExpired(error as Error) || message.method === 'initialize') {
+      // Re-initializing in response to a failed initialize would loop. And a session that is gone
+      // because this proxy is closing - its DELETE is on the way - is not one to open again: nobody
+      // would ever end the new one.
+      if (!isSessionExpired(error as Error) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
         onServerError(error as Error)
         replyWithError(message, error as Error)
         return
