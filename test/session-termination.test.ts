@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { randomUUID } from 'node:crypto'
-import { createMCPClient, listTools } from './utils.js'
+import { createMCPClient, listTools, type MCPClient } from './utils.js'
 
 const readBody = async (req: IncomingMessage) => {
   const chunks: Buffer[] = []
@@ -25,6 +25,7 @@ describe('a host that quits', () => {
   let sessions: Map<string, 'open' | 'ended'>
   /** The sessions the host's own requests were served in. */
   let served: Set<string>
+  let host: MCPClient | null = null
 
   beforeEach(async () => {
     sessions = new Map()
@@ -76,19 +77,23 @@ describe('a host that quits', () => {
   })
 
   afterEach(async () => {
+    // Still set only when the test failed before its host could quit
+    await host?.cleanup()
+    host = null
     server.closeAllConnections()
     await new Promise<void>((resolve) => server.close(() => resolve()))
   })
 
   it('ends the session it was using on the server', async () => {
-    const { client, cleanup } = await createMCPClient(url, ['--transport', 'http-only'])
-    await listTools(client)
+    host = await createMCPClient(url, ['--transport', 'http-only'])
+    await listTools(host.client)
     const used = [...served]
     expect(used).toHaveLength(1)
     expect(sessions.get(used[0])).toBe('open')
 
     // The host quits the way the SDK's stdio client does: it closes stdin and waits for the process to exit
-    await cleanup()
+    await host.cleanup()
+    host = null
 
     expect(sessions.get(used[0])).toBe('ended')
   }, 30_000)
