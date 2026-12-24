@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import type { FetchLike } from '@modelcontextprotocol/client'
-import { loadKerberosTokenSource, offersNegotiate, servicePrincipalName, withNegotiate } from './negotiate'
+import { loadKerberosTokenSource, normalizeServicePrincipalName, offersNegotiate, servicePrincipalName, withNegotiate } from './negotiate'
 
 const SERVER = 'https://mcp.example.com/mcp'
 
@@ -51,12 +51,25 @@ describe('Feature: Naming the service a ticket is for', () => {
     expect(servicePrincipalName('https://node01.corp.example:8443/mcp', 'linux')).toBe('HTTP@node01.corp.example')
     expect(servicePrincipalName('https://node01.corp.example/mcp', 'darwin')).toBe('HTTP@node01.corp.example')
   })
+
+  it('Scenario: A name given with --negotiate-spn is accepted in either form and put in the platform form', () => {
+    // As copied from `setspn -L`, then used on a Mac, and the other way round
+    expect(normalizeServicePrincipalName('HTTP/web01.corp.example', 'darwin')).toBe('HTTP@web01.corp.example')
+    expect(normalizeServicePrincipalName('HTTP@web01.corp.example', 'win32')).toBe('HTTP/web01.corp.example')
+    expect(normalizeServicePrincipalName(' HTTP/web01.corp.example ', 'win32')).toBe('HTTP/web01.corp.example')
+  })
+
+  it('Scenario: A name that is not service and host is refused', () => {
+    for (const bad of ['', 'web01.corp.example', 'HTTP/', 'HTTP/web01@CORP.EXAMPLE', 'HTTP/a b']) {
+      expect(() => normalizeServicePrincipalName(bad, 'linux')).toThrow(/service\/host or service@host/)
+    }
+  })
 })
 
 describe('Feature: Loading the kerberos package', () => {
   it('Scenario: A missing package is fatal, and says how to install it', async () => {
     const importModule = vi.fn().mockRejectedValue(new Error("Cannot find package 'kerberos'"))
-    await expect(loadKerberosTokenSource(importModule)).rejects.toThrow(/npx -p mcp-remote -p kerberos/)
+    await expect(loadKerberosTokenSource({ importModule })).rejects.toThrow(/npx -p mcp-remote -p kerberos/)
   })
 
   it('Scenario: A token is one SPNEGO step for the server, from the CommonJS default export', async () => {
@@ -64,16 +77,29 @@ describe('Feature: Loading the kerberos package', () => {
     const initializeClient = vi.fn().mockResolvedValue({ step })
     const importModule = vi.fn().mockResolvedValue({ default: { GSS_MECH_OID_SPNEGO: 6, initializeClient } })
 
-    const tokenFor = await loadKerberosTokenSource(importModule)
+    const tokenFor = await loadKerberosTokenSource({ importModule })
 
     await expect(tokenFor(SERVER)).resolves.toBe('YIIGhgYGKwYBBQUCoIIGejCCBnag')
     expect(initializeClient).toHaveBeenCalledWith(servicePrincipalName(SERVER), { mechOID: 6 })
     expect(step).toHaveBeenCalledWith('')
   })
 
+  it('Scenario: A service principal from --negotiate-spn is used instead of the URL host', async () => {
+    // A load balancer or DNS alias in front of a service registered under its own name
+    const initializeClient = vi.fn().mockResolvedValue({ step: vi.fn().mockResolvedValue('token') })
+    const tokenFor = await loadKerberosTokenSource({
+      spn: 'HTTP@web01.corp.example',
+      importModule: async () => ({ GSS_MECH_OID_SPNEGO: 6, initializeClient }),
+    })
+
+    await tokenFor('https://mcp.corp.example/mcp')
+
+    expect(initializeClient).toHaveBeenCalledWith('HTTP@web01.corp.example', { mechOID: 6 })
+  })
+
   it('Scenario: No ticket names the service it was for', async () => {
     const initializeClient = vi.fn().mockRejectedValue(new Error('SEC_E_TARGET_UNKNOWN'))
-    const tokenFor = await loadKerberosTokenSource(async () => ({ GSS_MECH_OID_SPNEGO: 6, initializeClient }))
+    const tokenFor = await loadKerberosTokenSource({ importModule: async () => ({ GSS_MECH_OID_SPNEGO: 6, initializeClient }) })
 
     await expect(tokenFor(SERVER)).rejects.toThrow(`no Kerberos ticket for ${servicePrincipalName(SERVER)}: SEC_E_TARGET_UNKNOWN`)
   })

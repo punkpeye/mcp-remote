@@ -127,8 +127,9 @@ For a server that answers 401 with `WWW-Authenticate: Negotiate`, as an intranet
       ]
 ```
 
+- With a global install, install `kerberos` globally too. pnpm 10 skips a dependency's build script unless it is allowed, so add `--allow-build=kerberos`.
 - Nothing is asked of Kerberos until the server offers `Negotiate` in a 401. That request is then retried once with `Authorization: Negotiate <token>`, and every later request carries a fresh token from the start.
-- The ticket is for the service `HTTP/<host>` on Windows and `HTTP@<host>` elsewhere, where `<host>` is the server URL's host name without the port.
+- The ticket is for the service `HTTP/<host>` on Windows and `HTTP@<host>` elsewhere, where `<host>` is the server URL's host name without the port. When the service is registered under another name — behind a load balancer or a DNS alias, say — give it with `--negotiate-spn HTTP/web01.corp.example`, in either form.
 - Tokens go only to the MCP server's own origin, never to a request that already carries an `Authorization` header (an OAuth access token, or one from `--header`). They are never logged.
 - If the package cannot be loaded, mcp-remote exits at startup with an error saying how to install it. If no ticket can be had, the 401 is handed back and the reason goes to the log.
 - Kerberos only: NTLM takes several round trips on one connection, which is not supported. A server that falls back to NTLM still needs `--header-command` with `curl --negotiate`.

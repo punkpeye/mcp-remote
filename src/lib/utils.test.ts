@@ -475,6 +475,15 @@ describe('Feature: Command Line Arguments Parsing', () => {
     )
   })
 
+  it('Scenario: --negotiate-spn needs --negotiate, and a service/host value', async () => {
+    await expect(parseCommandLineArgs(['https://example.remote/server', '--negotiate-spn', 'HTTP/web01'], 'usage')).rejects.toThrow(
+      /only applies together with --negotiate/,
+    )
+    await expect(
+      parseCommandLineArgs(['https://example.remote/server', '--negotiate', '--negotiate-spn', 'web01'], 'usage'),
+    ).rejects.toThrow(/service\/host or service@host/)
+  })
+
   it('Scenario: --no-oauth is reported back to the caller', async () => {
     const result = await parseCommandLineArgs(['https://example.remote/server', '--no-oauth'], 'usage')
     expect(result.noOAuth).toBe(true)

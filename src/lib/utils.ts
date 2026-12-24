@@ -62,7 +62,13 @@ import {
   type HeaderCommand,
 } from './header-command'
 import { loadInstructionsFile, withLocalInstructions } from './instructions'
-import { loadKerberosTokenSource, servicePrincipalName, withNegotiate, type NegotiateTokenSource } from './negotiate'
+import {
+  loadKerberosTokenSource,
+  normalizeServicePrincipalName,
+  servicePrincipalName,
+  withNegotiate,
+  type NegotiateTokenSource,
+} from './negotiate'
 import { AddressInfo } from 'net'
 import { createServer, Server, ServerResponse } from 'http'
 import crypto from 'crypto'
@@ -3614,6 +3620,12 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
   if (negotiate && headerCommand !== undefined) {
     throw new Error('--negotiate cannot be combined with --header-command; both supply the credential')
   }
+  const negotiateSpnIndex = args.indexOf('--negotiate-spn')
+  let negotiateSpn: string | undefined
+  if (negotiateSpnIndex !== -1) {
+    if (!negotiate) throw new Error('--negotiate-spn only applies together with --negotiate')
+    negotiateSpn = normalizeServicePrincipalName(args[negotiateSpnIndex + 1] ?? '')
+  }
 
   // Run once now, so a command that cannot produce credentials stops the start rather than
   // surfacing as a refused request later. Its headers stay out of `headers`: they change on every
@@ -3630,8 +3642,8 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
   // Loaded now, so a missing `kerberos` package stops the start. No ticket is asked for until the
   // server offers Negotiate: one asked for here could only be wasted, or fail for a server that
   // never wanted it.
-  NEGOTIATE = negotiate ? await loadKerberosTokenSource() : undefined
-  if (negotiate) log(`Answering a Negotiate challenge with a Kerberos ticket for ${servicePrincipalName(serverUrl)}`)
+  NEGOTIATE = negotiate ? await loadKerberosTokenSource({ spn: negotiateSpn }) : undefined
+  if (negotiate) log(`Answering a Negotiate challenge with a Kerberos ticket for ${negotiateSpn ?? servicePrincipalName(serverUrl)}`)
 
   // Calculate hash with all parsed parameters for cache isolation
   const serverUrlHash = getServerUrlHash(

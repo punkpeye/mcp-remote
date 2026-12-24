@@ -25,10 +25,20 @@ interface KerberosModule {
   initializeClient(service: string, options: { mechOID: number }): Promise<{ step(challenge: string): Promise<string> }>
 }
 
-/** The service principal for a server: `HTTP/host` for SSPI on Windows, `HTTP@host` for GSSAPI elsewhere. */
+/**
+ * A service principal name in the form the platform's Kerberos library wants: `service/host` for
+ * SSPI on Windows, `service@host` for GSSAPI elsewhere. Either form is accepted, since the name is
+ * usually copied from wherever the service was registered, whatever platform that was.
+ */
+export function normalizeServicePrincipalName(spn: string, platform: NodeJS.Platform = process.platform): string {
+  const match = spn.trim().match(/^([^/@\s]+)[/@]([^/@\s]+)$/)
+  if (!match) throw new Error(`--negotiate-spn must be service/host or service@host, such as HTTP/web.example.com`)
+  return platform === 'win32' ? `${match[1]}/${match[2]}` : `${match[1]}@${match[2]}`
+}
+
+/** The service principal for a server by default: `HTTP` at the URL's host name, without the port. */
 export function servicePrincipalName(serverUrl: string, platform: NodeJS.Platform = process.platform): string {
-  const host = new URL(serverUrl).hostname
-  return platform === 'win32' ? `HTTP/${host}` : `HTTP@${host}`
+  return normalizeServicePrincipalName(`HTTP/${new URL(serverUrl).hostname}`, platform)
 }
 
 /** Whether a `WWW-Authenticate` value offers the Negotiate scheme, alone or among other challenges. */
@@ -40,11 +50,15 @@ export function offersNegotiate(header: string | null): boolean {
  * Loads the `kerberos` package and returns a source of tokens from it. A failure here is fatal to
  * the caller, so a missing package stops the start rather than surfacing as a refused request.
  *
+ * @param spn The service principal to ask for, from `--negotiate-spn`, already normalized. By
+ *   default the server URL's, which is wrong when the service is registered under another name -
+ *   behind a load balancer or a DNS alias, say.
  * @param importModule How to load a package by name; replaced in tests
  */
-export async function loadKerberosTokenSource(
-  importModule: (name: string) => Promise<unknown> = (name) => import(name),
-): Promise<NegotiateTokenSource> {
+export async function loadKerberosTokenSource({
+  spn: fixedSpn,
+  importModule = (name) => import(name),
+}: { spn?: string; importModule?: (name: string) => Promise<unknown> } = {}): Promise<NegotiateTokenSource> {
   let kerberos: KerberosModule
   try {
     // A variable, so neither the bundler nor the type checker goes looking for a package that is
@@ -60,7 +74,7 @@ export async function loadKerberosTokenSource(
   }
 
   return async (serverUrl) => {
-    const spn = servicePrincipalName(serverUrl)
+    const spn = fixedSpn ?? servicePrincipalName(serverUrl)
     try {
       const client = await kerberos.initializeClient(spn, { mechOID: kerberos.GSS_MECH_OID_SPNEGO })
       return await client.step('')
