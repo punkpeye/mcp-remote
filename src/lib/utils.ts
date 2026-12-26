@@ -473,10 +473,11 @@ const isReconnectionExhausted = (error: Error) => error.message.startsWith('Maxi
 
 /**
  * Whether a server that did not open the event stream may still do so later: it could not be reached,
- * it is failing or restarting, or it has yet to notice that the old stream is gone (409).
+ * it is failing or restarting, it has yet to notice that the old stream is gone (409), or too many
+ * clients are coming back at once (429).
  */
 const mayOpenStreamLater = (error: unknown) =>
-  error instanceof SdkHttpError ? error.status === 409 || error.status >= 500 : error instanceof TypeError
+  error instanceof SdkHttpError ? error.status === 409 || error.status === 429 || error.status >= 500 : error instanceof TypeError
 
 /** How long to wait before reopening a change-notification stream that ended. */
 const SUBSCRIPTION_REOPEN_DELAY_MS = 2_000

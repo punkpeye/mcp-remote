@@ -110,6 +110,7 @@ describe('Feature: Reopening the stream the server pushes notifications down', (
     ['cannot be reached', unreachable],
     ['is being restarted behind a proxy', refusal(502)],
     ['has not noticed that the old stream is gone', refusal(409)],
+    ['is turning away clients that all reconnect at once', refusal(429)],
   ])('Scenario: the stream comes back after the server %s for ten minutes', async (_, answer) => {
     // Given a client whose event stream drops, and a server that will not open another for a while
     await connect()
