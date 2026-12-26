@@ -2270,6 +2270,9 @@ export function mergeHeaders(...sources: HeaderSource[]): Record<string, string>
   return Object.fromEntries(merged.values())
 }
 
+/** How long the HTTP probe's session is given to end before the probe is closed regardless. */
+const PROBE_SESSION_TERMINATION_TIMEOUT_MS = 5_000
+
 /**
  * Creates and connects to a remote server with OAuth authentication
  * @param client The client to connect with
@@ -2413,6 +2416,16 @@ export async function connectToRemoteServer(
           { capabilities: {}, ...(protocolMode === 'auto' ? { versionNegotiation: { mode: 'auto' as const } } : {}) },
         )
         await testClient.connect(testTransport)
+        // The probe has asked its one question. Left connected, it kept a session of its own open on
+        // the server - with the event stream the SDK opens after a handshake - for as long as this
+        // process ran, next to the session the proxy actually uses. End that session and close the
+        // probe, in the background so the connection it vouched for is not kept waiting.
+        void Promise.race([
+          testTransport.terminateSession().catch((error) => debugLog('Could not end the probe session', error)),
+          sleep(PROBE_SESSION_TERMINATION_TIMEOUT_MS),
+        ])
+          .then(() => testClient.close())
+          .catch((error) => debugLog('Could not close the probe', error))
       }
     }
     log(`Connected to remote server using ${transport.constructor.name}`)

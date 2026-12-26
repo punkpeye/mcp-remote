@@ -49,6 +49,7 @@ vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
       mockState.finishAuthCalls.push(code)
     })
     close = vi.fn().mockResolvedValue(undefined)
+    terminateSession = vi.fn().mockResolvedValue(undefined)
     constructor(
       public url: URL,
       public opts: unknown,
@@ -73,6 +74,7 @@ vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
       public info: unknown,
       public caps: unknown,
     ) {}
+    close = vi.fn().mockResolvedValue(undefined)
     async connect() {
       // The one-off "fallback test" client is what actually probes the server. Simulate the
       // server answering that probe with a 401, so the *test* transport is the one that receives
