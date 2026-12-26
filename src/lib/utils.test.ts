@@ -461,6 +461,29 @@ describe('Feature: Command Line Arguments Parsing', () => {
     ).rejects.toThrow(/only once/)
   })
 
+  it('Scenario: --negotiate cannot be combined with --header-command, which is then never run', async () => {
+    const command = `node -e "process.exit(2)"`
+    await expect(
+      parseCommandLineArgs(['https://example.remote/server', '--negotiate', '--header-command', command], 'usage'),
+    ).rejects.toThrow(/--negotiate cannot be combined with --header-command/)
+  })
+
+  it('Scenario: --negotiate without the kerberos package is fatal, and says how to install it', async () => {
+    // The package is optional and not installed here
+    await expect(parseCommandLineArgs(['https://example.remote/server', '--negotiate'], 'usage')).rejects.toThrow(
+      /needs the optional 'kerberos' package/,
+    )
+  })
+
+  it('Scenario: --negotiate-spn needs --negotiate, and a service/host value', async () => {
+    await expect(parseCommandLineArgs(['https://example.remote/server', '--negotiate-spn', 'HTTP/web01'], 'usage')).rejects.toThrow(
+      /only applies together with --negotiate/,
+    )
+    await expect(
+      parseCommandLineArgs(['https://example.remote/server', '--negotiate', '--negotiate-spn', 'web01'], 'usage'),
+    ).rejects.toThrow(/service\/host or service@host/)
+  })
+
   it('Scenario: --no-oauth is reported back to the caller', async () => {
     const result = await parseCommandLineArgs(['https://example.remote/server', '--no-oauth'], 'usage')
     expect(result.noOAuth).toBe(true)

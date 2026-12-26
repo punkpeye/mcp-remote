@@ -26,6 +26,7 @@ import {
   discoverOAuthServerInfo,
   forgetRejectedAuthorization,
   headersWithHeaderCommand,
+  fetchWithNegotiate,
 } from './lib/utils'
 import { KeepAliveConfig, StaticOAuthClientInformationFull, StaticOAuthClientMetadata } from './lib/types'
 import type { ProtocolMode } from './lib/protocol-era'
@@ -189,7 +190,7 @@ async function runProxy(
   if (
     !signsInWithoutACallbackPort &&
     !(await hasUsableTokens(serverUrlHash)) &&
-    (await serverIssuesAuthChallenge(serverUrl, headersWithHeaderCommand(headers)))
+    (await serverIssuesAuthChallenge(serverUrl, headersWithHeaderCommand(headers), fetchWithNegotiate(serverUrl)))
   ) {
     await authInitializer()
   }

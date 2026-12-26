@@ -110,9 +110,34 @@ A file that cannot be read is an error rather than a warning, so a mistyped path
 - If it fails at startup, mcp-remote exits with an error. Its output is never logged, and its stderr goes to the `--debug` log only.
 - Its headers replace any `--header` or `--header-file` header of the same name. They are sent only to the MCP server's own origin, never to a separate authorization server, and they do not replace an `Authorization` header set by a completed OAuth sign-in.
 
+### Windows and Kerberos sign-in (`--negotiate`)
+
+For a server that answers 401 with `WWW-Authenticate: Negotiate`, as an intranet server behind Windows authentication does, `--negotiate` signs in with the user's own Kerberos ticket: from Windows (SSPI) or from `kinit` elsewhere (GSSAPI). Node.js cannot ask the operating system for a ticket by itself, so this uses the optional [`kerberos`](https://www.npmjs.com/package/kerberos) package, which has to be installed next to `mcp-remote`:
+
+```json
+      "command": "npx",
+      "args": [
+        "-y",
+        "-p", "mcp-remote",
+        "-p", "kerberos",
+        "mcp-remote",
+        "https://intranet.example.com/mcp",
+        "--negotiate",
+        "--no-oauth"
+      ]
+```
+
+- With a global install, install `kerberos` globally too. pnpm 10 skips a dependency's build script unless it is allowed, so add `--allow-build=kerberos`.
+- Nothing is asked of Kerberos until the server offers `Negotiate` in a 401. That request is then retried once with `Authorization: Negotiate <token>`, and every later request carries a fresh token from the start.
+- The ticket is for the service `HTTP/<host>` on Windows and `HTTP@<host>` elsewhere, where `<host>` is the server URL's host name without the port. When the service is registered under another name — behind a load balancer or a DNS alias, say — give it with `--negotiate-spn HTTP/web01.corp.example`, in either form.
+- Tokens go only to the MCP server's own origin, never to a request that already carries an `Authorization` header (an OAuth access token, or one from `--header`). They are never logged.
+- If the package cannot be loaded, mcp-remote exits at startup with an error saying how to install it. If no ticket can be had, the 401 is handed back and the reason goes to the log.
+- Kerberos only: NTLM takes several round trips on one connection, which is not supported. A server that falls back to NTLM still needs `--header-command` with `curl --negotiate`.
+- It cannot be combined with `--header-command`, since both supply the credential.
+
 ### Servers that do not use OAuth
 
-By default a 401 starts an OAuth sign-in, which opens a browser. For a server that authenticates some other way — a fixed header, or one from `--header-command` — pass `--no-oauth`:
+By default a 401 starts an OAuth sign-in, which opens a browser. For a server that authenticates some other way — a fixed header, one from `--header-command`, or a Kerberos ticket from `--negotiate` — pass `--no-oauth`:
 
 - No OAuth discovery, client registration or callback server is set up, and no browser is ever opened.
 - A 401 when connecting ends the start with an error naming the flags that decide what was sent. A 401 later in the session is returned to the client as an error, after `--header-command` (if given) has been run again.
