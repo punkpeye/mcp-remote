@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import open from 'open'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { NodeOAuthClientProvider } from './node-oauth-client-provider'
 import { getConfigFilePath, writeJsonFile } from './mcp-auth-config'
@@ -138,7 +139,7 @@ describe('Feature: Instances sharing a store redeem a refresh token once between
       authProvider,
       fetch: authProvider.coordinateTokenRequests(server.fetch),
     })
-    return { connect: () => client.connect(transport, { timeout: 5000 }), signIn }
+    return { authProvider, connect: () => client.connect(transport, { timeout: 5000 }), signIn }
   }
 
   const stored = async () => JSON.parse(await readFile(getConfigFilePath(serverUrlHash, 'tokens.json'), 'utf8'))
@@ -221,5 +222,20 @@ describe('Feature: Instances sharing a store redeem a refresh token once between
     expect(server.refused).toEqual(['rt-1'])
     expect(signIn).not.toHaveBeenCalled()
     expect(await stored()).toMatchObject({ access_token: 'at-2', refresh_token: 'rt-2' })
+  })
+
+  it('Scenario: A 401 met on the way out neither redeems the refresh token nor opens a browser', async () => {
+    // Given a process about to exit, with a request still under way that the server refuses
+    server.revoked.add('at-1')
+    const { authProvider, connect, signIn } = instance()
+    signIn.mockRestore()
+    authProvider.prepareToExit()
+
+    await expect(connect()).rejects.toThrow(/shutting down/)
+
+    // Then the sign-in is still there for the next start, and no tab was opened for nobody
+    expect(server.redeemed).toEqual([])
+    expect(open).not.toHaveBeenCalled()
+    expect(await stored()).toMatchObject({ access_token: 'at-1', refresh_token: 'rt-1' })
   })
 })

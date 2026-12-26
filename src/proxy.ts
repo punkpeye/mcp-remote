@@ -14,6 +14,7 @@ import { createFetchWithInit } from '@modelcontextprotocol/client'
 import type { Transport } from '@modelcontextprotocol/client'
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 import {
+  closeRemoteTransport,
   connectToRemoteServer,
   log,
   debugLog,
@@ -286,7 +287,7 @@ async function runProxy(
 
     // Setup cleanup handler
     const cleanup = async () => {
-      await remoteTransport.close()
+      await closeRemoteTransport(remoteTransport)
       await localTransport.close()
       // Only close the server if it was initialized
       if (server) {
@@ -363,7 +364,7 @@ async function runProxyWithoutOAuth(
     log(`Proxy established successfully between local STDIO and remote ${remoteTransport.constructor.name}`)
 
     setupSignalHandlers(async () => {
-      await remoteTransport.close()
+      await closeRemoteTransport(remoteTransport)
       await localTransport.close()
     })
   } catch (error) {

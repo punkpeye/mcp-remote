@@ -1818,6 +1818,39 @@ describe('NodeOAuthClientProvider - proactive token refresh', () => {
     expect(results.map((r) => r?.access_token)).toEqual(['fresh-token', 'fresh-token', 'fresh-token'])
   })
 
+  it('Scenario: a process about to exit leaves the refresh token alone', async () => {
+    withStoredTokens(storedTokens({ expires_at: Date.now() - 1000 }))
+    const provider = new NodeOAuthClientProvider(options)
+
+    // When the process ends its session on the way out, and that DELETE asks for the token
+    provider.prepareToExit()
+    const result = await provider.tokens()
+
+    // Then it gets the one at hand: a refresh the exit cuts off would leave a spent token on disk
+    expect(result?.access_token).toBe('stale-token')
+    expect(mockRefresh).not.toHaveBeenCalled()
+  })
+
+  it('Scenario: a refresh already under way when the process is about to exit is waited for', async () => {
+    withStoredTokens(storedTokens({ expires_at: Date.now() - 1000 }))
+    let answer!: (tokens: unknown) => void
+    mockRefresh.mockReturnValue(new Promise((resolve) => (answer = resolve)))
+    const provider = new NodeOAuthClientProvider(options)
+    const request = provider.tokens()
+    await vi.waitFor(() => expect(mockRefresh).toHaveBeenCalledTimes(1))
+
+    provider.prepareToExit()
+    const onTheWayOut = provider.tokens()
+    answer({ access_token: 'fresh-token', refresh_token: 'r2', token_type: 'Bearer', expires_in: 3600 })
+
+    // The refresh token is spent by now, so what it was spent on has to reach the disk
+    await expect(Promise.all([request, onTheWayOut])).resolves.toMatchObject([
+      { access_token: 'fresh-token' },
+      { access_token: 'fresh-token' },
+    ])
+    expect(mockRefresh).toHaveBeenCalledTimes(1)
+  })
+
   it('Scenario: a failed refresh falls back to the stored token', async () => {
     withStoredTokens(storedTokens({ expires_at: Date.now() - 1000 }))
     mockRefresh.mockRejectedValue(new Error('authorization server unreachable'))

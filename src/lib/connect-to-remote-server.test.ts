@@ -99,7 +99,7 @@ vi.mock('@modelcontextprotocol/client', async (importOriginal) => {
 })
 
 // Import after mocks are registered.
-import { connectToRemoteServer, parseCommandLineArgs } from './utils'
+import { closeRemoteTransport, connectToRemoteServer, parseCommandLineArgs } from './utils'
 import type { AuthCodeResult } from './types'
 
 describe('connectToRemoteServer', () => {
@@ -113,6 +113,18 @@ describe('connectToRemoteServer', () => {
     mockState.providerlessRefusalsRemaining = 0
     // Keep test output quiet; connectToRemoteServer logs to stderr.
     vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  it('Scenario: Closing the transport tells its auth provider about the exit before the DELETE asks for a token', async () => {
+    mockState.connectFailuresRemaining = 0
+    const steps: string[] = []
+    const authProvider = { prepareToExit: () => steps.push('prepareToExit') }
+    const transport = await connectToRemoteServer(null, 'https://mcp.example.com/mcp', authProvider as any, {}, vi.fn(), 'http-only')
+    Object.assign(transport, { sessionId: 'session-1', terminateSession: async () => steps.push('DELETE') })
+
+    await closeRemoteTransport(transport)
+
+    expect(steps).toEqual(['prepareToExit', 'DELETE'])
   })
 
   describe('with --no-oauth', () => {
