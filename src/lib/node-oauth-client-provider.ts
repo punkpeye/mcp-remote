@@ -413,6 +413,11 @@ export interface TokenRequestCoordinator {
   coordinateTokenRequests(fetchFn: FetchLike): FetchLike
 }
 
+/** What closing the remote transport tells an auth provider first. */
+export interface ExitAware {
+  prepareToExit(): void
+}
+
 /**
  * Whether the SDK should skip the RFC 8414 §3.3 issuer echo check when it discovers the
  * authorization server. The transports take this as their own option rather than reading it off
@@ -426,7 +431,7 @@ export interface IssuerMetadataValidationPolicy {
  * Implements the OAuthClientProvider interface for Node.js environments.
  * Handles OAuth flow and token storage for MCP clients.
  */
-export class NodeOAuthClientProvider implements OAuthClientProvider, TokenRequestCoordinator, IssuerMetadataValidationPolicy {
+export class NodeOAuthClientProvider implements OAuthClientProvider, TokenRequestCoordinator, IssuerMetadataValidationPolicy, ExitAware {
   private serverUrlHash: string
   private callbackPath: string
   private clientName: string
@@ -478,6 +483,8 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
   private unansweredSignIns: number[] = []
   /** In-flight proactive refresh, so concurrent requests share one refresh_token use */
   private refreshInFlight: Promise<OAuthTokensWithExpiresAt | undefined> | null = null
+  /** Set once the process is about to exit. See {@link prepareToExit}. */
+  private exiting = false
   /**
    * Refresh tokens the authorization server refused, and bearer credentials the MCP server answered
    * with 401: what "the refused token" means when this instance is asked to discard it, rather than
@@ -1069,6 +1076,18 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
   }
 
   /**
+   * Leaves the stored sign-in as it is from here on, because the process is about to exit.
+   *
+   * A server that rotates refresh tokens has spent one the moment it is presented. An exit that cuts
+   * the exchange off loses what it was spent on, and the next start finds only the spent token: a
+   * browser sign-in, or under reuse detection a revoked grant. So neither a refresh nor a sign-in is
+   * started any more, while a refresh already under way is still waited for.
+   */
+  prepareToExit(): void {
+    this.exiting = true
+  }
+
+  /**
    * Gets the OAuth tokens if they exist
    * @returns The OAuth tokens or undefined
    */
@@ -1132,8 +1151,9 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
       // Renew before the token is sent rather than after the server rejects it.
       // Waiting for a 401 assumes the server answers expiry with exactly 401 -
       // one that replies 400 or 403 instead never reaches the SDK's refresh path
-      // and the connection just fails (see issue #273).
-      if (isExpired && this.hasExplicitTokenEndpoint) {
+      // and the connection just fails (see issue #273). Not on the way out: see `prepareToExit`.
+      const mayRenew = !this.exiting || this.refreshInFlight !== null
+      if (isExpired && mayRenew && this.hasExplicitTokenEndpoint) {
         try {
           await this.renewClientCredentials(tokens.requested_scope ?? tokens.scope)
           // Read the newly persisted token directly: a short-lived token may already fall inside
@@ -1150,7 +1170,7 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
           return this.asBearerTokens(tokens)
         }
       }
-      if (isExpired && tokens.refresh_token) {
+      if (isExpired && mayRenew && tokens.refresh_token) {
         const refreshed = await this.refreshTokens(tokens.refresh_token)
         if (refreshed) {
           return this.asBearerTokens(refreshed)
@@ -1436,8 +1456,10 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
   coordinateTokenRequests(fetchFn: FetchLike): FetchLike {
     return async (url, init) => {
       const refreshToken = refreshTokenRedeemedBy(init)
-      if (refreshToken !== undefined)
+      if (refreshToken !== undefined) {
+        if (this.exiting) throw new Error('Not refreshing the token: mcp-remote is shutting down')
         return this.redeemForSdk(refreshToken, (sent) => this.sendRefresh(fetchFn, url, withRefreshToken(init, sent)))
+      }
 
       const response = await fetchFn(url, init)
       if (response.status === 401) this.noteRejectedBearer(init)
@@ -1814,6 +1836,8 @@ export class NodeOAuthClientProvider implements OAuthClientProvider, TokenReques
    * @param authorizationUrl The URL to redirect to
    */
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {
+    if (this.exiting) throw new Error('Not starting a sign-in: mcp-remote is shutting down')
+
     // A refused refresh sends the SDK down the full authorization path, so without this the brake
     // would turn an exchange loop into a browser-tab loop - the same storm, more visible.
     if (this.inTokenStorm()) throw this.tokenStormError()

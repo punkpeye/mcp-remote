@@ -10,7 +10,7 @@ import {
   UnauthorizedError,
 } from '@modelcontextprotocol/client'
 import type { FetchLike, OAuthClientInformationFull, Transport } from '@modelcontextprotocol/client'
-import type { IssuerMetadataValidationPolicy, TokenRequestCoordinator } from './node-oauth-client-provider'
+import type { ExitAware, IssuerMetadataValidationPolicy, TokenRequestCoordinator } from './node-oauth-client-provider'
 import {
   canFulfilInputRequest,
   discoverRequest,
@@ -2378,6 +2378,7 @@ export async function connectToRemoteServer(
         fetch: transportFetch,
         skipIssuerMetadataValidation,
       })
+  if (authProvider) remoteAuthProviders.set(transport, authProvider)
 
   // When connecting without a Client (proxy mode), the auth challenge (401) is not received by
   // `transport` itself but by the one-off `testTransport` created below. The SDK stores the
@@ -3690,6 +3691,9 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
 /** The close already under way for each remote transport, so every caller waits on the same one. */
 const remoteTransportsClosing = new WeakMap<Transport, Promise<void>>()
 
+/** The auth provider each remote transport signs in with, which has to hear about the exit first. */
+const remoteAuthProviders = new WeakMap<Transport, OAuthClientProvider>()
+
 /**
  * Closes the transport to the remote server, ending its session there first.
  *
@@ -3700,6 +3704,9 @@ const remoteTransportsClosing = new WeakMap<Transport, Promise<void>>()
  * does not answer at all is given {@link SESSION_TERMINATION_TIMEOUT_MS}, then the transport is
  * closed anyway, which also abandons the DELETE.
  *
+ * The DELETE goes out with the token at hand. Refreshing it on the way out could cost the user their
+ * sign-in, so the auth provider is told not to; see `NodeOAuthClientProvider.prepareToExit`.
+ *
  * Both `mcpProxy`, when the client's side closes, and the process's shutdown call this, in either
  * order and usually in the same tick. They share one close, so the exit waits for the DELETE that
  * is already on its way instead of aborting it.
@@ -3708,6 +3715,7 @@ export function closeRemoteTransport(transport: Transport): Promise<void> {
   let closing = remoteTransportsClosing.get(transport)
   if (!closing) {
     closing = (async () => {
+      ;(remoteAuthProviders.get(transport) as Partial<ExitAware> | undefined)?.prepareToExit?.()
       // Only the Streamable HTTP transport has a session to end; SSE ends with its stream
       const sessionful = transport as Transport & { terminateSession?: () => Promise<void> }
       if (sessionful.sessionId && sessionful.terminateSession) {
