@@ -464,6 +464,21 @@ const SUBSCRIPTION_LIFETIME_MS = 24 * 60 * 60 * 1000
  */
 const MULTI_ROUND_TRIP_LEG_TIMEOUT_MS = 10 * 60 * 1000
 
+/** How long to wait before asking for a lost event stream again. Doubles with every attempt, up to the maximum. */
+const EVENT_STREAM_REOPEN_DELAY_MS = 5_000
+const EVENT_STREAM_REOPEN_MAX_DELAY_MS = 30_000
+
+/** The SDK has no error code for giving up on a stream it was reconnecting, so its message has to do. */
+const isReconnectionExhausted = (error: Error) => error.message.startsWith('Maximum reconnection attempts')
+
+/**
+ * Whether a server that did not open the event stream may still do so later: it could not be reached,
+ * it is failing or restarting, it has yet to notice that the old stream is gone (409), or too many
+ * clients are coming back at once (429).
+ */
+const mayOpenStreamLater = (error: unknown) =>
+  error instanceof SdkHttpError ? error.status === 409 || error.status === 429 || error.status >= 500 : error instanceof TypeError
+
 /** How long to wait before reopening a change-notification stream that ended. */
 const SUBSCRIPTION_REOPEN_DELAY_MS = 2_000
 
@@ -691,6 +706,8 @@ export function mcpProxy({
   let reauthorizeInFlight: Promise<void> | null = null
   /** In-flight recovery from a reconnected stream. See `onStreamReconnect` below. */
   let sessionResumption: Promise<void> | null = null
+  /** The stream the SDK last gave up on, and whether a request was waiting on it. See `transportToServer.onerror` below. */
+  let abandonedStream: { belongsToRequest: boolean } | undefined
   /**
    * Client requests that have gone to the server and are still waiting on an answer.
    *
@@ -1008,7 +1025,19 @@ export function mcpProxy({
   }
 
   transportToClient.onerror = onClientError
-  transportToServer.onerror = onServerError
+  transportToServer.onerror = (error) => {
+    onServerError(error)
+    // The 2026-07-28 era has no such stream: its notifications arrive on a subscription
+    if (!(transportToServer instanceof StreamableHTTPClientTransport) || era?.era === 'modern' || !isReconnectionExhausted(error)) return
+
+    // The SDK gives up on a request's own stream with the same error, but calls `onRequestStreamEnd`
+    // straight after it. If that has not happened by the time this runs, it was the event stream.
+    const stream = { belongsToRequest: false }
+    abandonedStream = stream
+    queueMicrotask(() => {
+      if (!stream.belongsToRequest) void reopenEventStream(transportToServer)
+    })
+  }
 
   // The stream coming back is not the session coming back. Nothing below this layer notices:
   // the EventSource reconnects, the endpoint moves to a session the server has just created,
@@ -1041,6 +1070,41 @@ export function mcpProxy({
 
   if (keepAlive?.enabled) {
     keepAliveTimer = startKeepAlive(keepAlive.intervalMs)
+  }
+
+  function noteRequestStreamEnd() {
+    if (abandonedStream) abandonedStream.belongsToRequest = true
+  }
+
+  /**
+   * Opens the stream the server pushes notifications down again, after the SDK has given up on it.
+   *
+   * The SDK makes two attempts, some 2.5 seconds in all, which a laptop waking up or a server being
+   * redeployed easily outlasts. Requests are POSTs of their own and go on working, so nothing else
+   * notices that the server can no longer reach the client.
+   */
+  async function reopenEventStream(transport: StreamableHTTPClientTransport) {
+    const { sessionId } = transport
+    let delay = EVENT_STREAM_REOPEN_DELAY_MS
+
+    while (true) {
+      await sleep(delay)
+      // A session that was replaced in the meantime came with a stream of its own
+      if (transportToClientClosed || transportToServerClosed || transport.sessionId !== sessionId) return
+
+      try {
+        // Without an event id this asks for a new stream rather than the rest of an old one
+        await transport.resumeStream('')
+        log('Reopened the event stream from the remote server')
+        return
+      } catch (error) {
+        // The next request replaces a session that is gone. After a 401 it completes the sign-in
+        // this attempt may have started, and asking again could only start another.
+        if (!mayOpenStreamLater(error)) return
+      }
+
+      delay = Math.min(delay * 2, EVENT_STREAM_REOPEN_MAX_DELAY_MS)
+    }
   }
 
   function onClientError(error: Error) {
@@ -1605,7 +1669,7 @@ export function mcpProxy({
 
       const id = `mcp-remote-keepalive-${++pingSeq}`
       pendingPings.add(id)
-      transportToServer.send({ jsonrpc: '2.0', id, method: 'ping' }).catch((error) => {
+      transportToServer.send({ jsonrpc: '2.0', id, method: 'ping' }, { onRequestStreamEnd: noteRequestStreamEnd }).catch((error) => {
         // A failed ping is not fatal on its own - the next request is what decides whether the
         // connection is really gone - so this is reported rather than escalated.
         pendingPings.delete(id)
@@ -1813,6 +1877,7 @@ export function mcpProxy({
     const sendOptions = awaitsAnswer
       ? {
           onRequestStreamEnd: () => {
+            noteRequestStreamEnd()
             forgetAbort()
             failUnansweredRequest(message)
           },
