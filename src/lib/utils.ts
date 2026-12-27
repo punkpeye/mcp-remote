@@ -69,6 +69,7 @@ import {
   withNegotiate,
   type NegotiateTokenSource,
 } from './negotiate'
+import { HEADER_MISMATCH_ERROR_CODE, paramHeadersFor, readParamHeaders, type ParamHeader } from './param-headers'
 import { AddressInfo } from 'net'
 import { createServer, Server, ServerResponse } from 'http'
 import crypto from 'crypto'
@@ -488,6 +489,15 @@ const SUBSCRIPTION_LIFETIME_MS = 24 * 60 * 60 * 1000
  */
 const MULTI_ROUND_TRIP_LEG_TIMEOUT_MS = 10 * 60 * 1000
 
+/**
+ * How long to wait for each page of a tool list this proxy asks for itself, and how many to read.
+ *
+ * It does so while the client waits on a call the server refused, and the refusal is a good enough
+ * answer if the list does not come.
+ */
+const TOOL_LIST_TIMEOUT_MS = 30_000
+const MAX_TOOL_LIST_PAGES = 100
+
 /** How long to wait before asking for a lost event stream again. Doubles with every attempt, up to the maximum. */
 const EVENT_STREAM_REOPEN_DELAY_MS = 5_000
 const EVENT_STREAM_REOPEN_MAX_DELAY_MS = 30_000
@@ -750,6 +760,16 @@ export function mcpProxy({
    */
   const modernRequestAborts = new Map<string | number, AbortController>()
 
+  /** Whether a request goes to a 2026-07-28 server over Streamable HTTP, with a POST of its own. */
+  const isModernHttpRequest = (request: Message) =>
+    transportToServer.hasPerRequestStream === true && (era?.era === 'modern' || (era === null && carriesModernMeta(request)))
+
+  /** The arguments each tool wants repeated as `Mcp-Param-*` headers, from the lists the server has sent. */
+  const paramHeadersByTool = new Map<string, ParamHeader[]>()
+
+  /** Calls sent again after a `HeaderMismatch`, which are not sent a third time. */
+  const resentCalls = new WeakSet<Message>()
+
   const messageTransformer = createMessageTransformer({
     transformRequestFunction: (request: Message) => {
       // Block tools/call for ignored tools
@@ -796,8 +816,9 @@ export function mcpProxy({
       // `result` at all, and a server may answer with one that omits `tools`. Filtering either
       // used to throw, and the throw took the forward down with it, so the client was left with
       // no answer rather than the error the server actually sent (see issues #164 and #310).
-      const tools = res.result?.tools
-      if (!Array.isArray(tools)) return res
+      const listed = res.result?.tools
+      if (!Array.isArray(listed)) return res
+      const tools = isModernHttpRequest(req) ? recordParamHeaders(listed) : listed
       return {
         ...res,
         result: {
@@ -897,6 +918,19 @@ export function mcpProxy({
 
   transportToServer.onmessage = (_message) => {
     const incomingId = (_message as any).id
+
+    // The client is not told about this refusal unless the tool list turns out not to explain it
+    const refusedCall = (_message as any).error?.code === HEADER_MISMATCH_ERROR_CODE ? pendingRequests.get(incomingId) : undefined
+    if (refusedCall?.method === 'tools/call' && isModernHttpRequest(refusedCall) && !resentCalls.has(refusedCall)) {
+      resentCalls.add(refusedCall)
+      void refreshParamHeaders(refusedCall).then((changed) => {
+        // Cancelled while the list was on its way
+        if (pendingRequests.get(incomingId) !== refusedCall) return
+        if (changed) void sendToServer(refusedCall)
+        else transportToServer.onmessage?.(_message)
+      })
+      return
+    }
 
     // Answered, so there is no stream left to close if the client cancels it now
     if ((_message as any).method === undefined && incomingId !== undefined) modernRequestAborts.delete(incomingId)
@@ -1328,11 +1362,71 @@ export function mcpProxy({
         reject(reason)
       }
 
-      transportToServer.send(build(id)).catch((error) => {
+      const request = build(id)
+      transportToServer.send(request, { headers: mirroredParams(request) }).catch((error) => {
         release()
         reject(error)
       })
     })
+  }
+
+  /** The `Mcp-Param-*` headers a request needs, if it is a call of a tool that asks for any. */
+  function mirroredParams(request: Message): Record<string, string> | undefined {
+    const wanted = request.method === 'tools/call' ? paramHeadersByTool.get(request.params?.name) : undefined
+    return wanted?.length && isModernHttpRequest(request)
+      ? paramHeadersFor(wanted, request.params?.arguments, encodeMcpHeaderValue)
+      : undefined
+  }
+
+  /**
+   * Notes which arguments the listed tools want mirrored, and leaves out the tools that ask for it in
+   * a way the spec does not allow, which a client has to reject.
+   */
+  function recordParamHeaders(tools: any[]): any[] {
+    return tools.filter((tool) => {
+      const read = readParamHeaders(tool?.inputSchema)
+      if ('invalid' in read) {
+        log(`Leaving out the tool "${tool.name}", whose definition is invalid: ${read.invalid}`)
+        return false
+      }
+      paramHeadersByTool.set(tool?.name, read.headers)
+      return true
+    })
+  }
+
+  /**
+   * Lists the server's tools again, because it refused a call over its headers.
+   *
+   * The client may have called a tool it remembers from an earlier connection, without listing the
+   * tools on this one, or the tool may have changed since.
+   *
+   * @param call The call the server refused
+   * @returns Whether the call now gets different headers, and so is worth sending again
+   */
+  async function refreshParamHeaders(call: Message): Promise<boolean> {
+    log(`Remote server refused the headers of a call to "${call.params?.name}", listing its tools again`)
+    const before = JSON.stringify(mirroredParams(call))
+
+    try {
+      let cursor: string | undefined
+      for (let page = 0; page < MAX_TOOL_LIST_PAGES; page++) {
+        const { result, error } = await askRemote((id) => {
+          // The call's own metadata, for a client that wrote it itself, less what belongs to that call
+          const _meta = { ...call.params?._meta, progressToken: undefined }
+          const list = { jsonrpc: '2.0', id, method: 'tools/list', params: { cursor, _meta } }
+          return era?.era === 'modern' ? stampModernMeta(list, clientIdentity, era.version) : list
+        }, TOOL_LIST_TIMEOUT_MS)
+        if (!Array.isArray(result?.tools)) throw new Error(error?.message ?? 'the answer has no tools')
+
+        recordParamHeaders(result.tools)
+        cursor = result.nextCursor
+        if (typeof cursor !== 'string' || result.tools.some((tool: any) => tool?.name === call.params?.name)) break
+      }
+    } catch (error) {
+      log(`Could not list the remote server's tools: ${(error as Error).message}`)
+    }
+
+    return JSON.stringify(mirroredParams(call)) !== before
   }
 
   /**
@@ -1889,8 +1983,7 @@ export function mcpProxy({
 
     // Closing this request's stream is how a modern server learns that the client cancelled it. The
     // era may have been negotiated, or the client may speak 2026-07-28 natively and carry it per request.
-    const treatAsModern = era?.era === 'modern' || (era === null && carriesModernMeta(message))
-    const abort = treatAsModern && awaitsAnswer && transportToServer.hasPerRequestStream === true ? new AbortController() : undefined
+    const abort = awaitsAnswer && isModernHttpRequest(message) ? new AbortController() : undefined
     if (abort) modernRequestAborts.set(message.id!, abort)
     const forgetAbort = () => {
       if (abort && modernRequestAborts.get(message.id!) === abort) modernRequestAborts.delete(message.id!)
@@ -1906,6 +1999,7 @@ export function mcpProxy({
             failUnansweredRequest(message)
           },
           requestSignal: abort?.signal,
+          headers: mirroredParams(message),
         }
       : undefined
 

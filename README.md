@@ -561,7 +561,7 @@ npx mcp-remote https://example.remote/mcp --protocol auto
 It is off by default because every server in the wild today is a legacy one, and the probe is a round
 trip those connections do not need.
 
-The two modern surfaces with no `2025-11-25` equivalent are bridged as well:
+The modern surfaces with no `2025-11-25` equivalent are bridged as well:
 
 - **Change notifications.** The modern era only sends `notifications/tools/list_changed` and friends
   down a `subscriptions/listen` stream the client opens. A 2025-era client never opens one, so
@@ -573,6 +573,10 @@ The two modern surfaces with no `2025-11-25` equivalent are bridged as well:
   request with the answers and a byte-exact echo of the server's `requestState`. The client is never
   told any of this happened: it is still waiting on the one request it sent, and that is what it is
   answered with. Capped at 10 rounds.
+- **Arguments mirrored into headers.** A tool can mark arguments with `x-mcp-header`, so that a gateway
+  can route on them without reading the body, and the server then refuses a call that does not repeat
+  them as `Mcp-Param-*` headers. `mcp-remote` adds those headers, and leaves out of `tools/list` the
+  tools whose annotations are invalid, as the specification asks of a client.
 
 A question this proxy cannot put to a 2025-era client — anything outside sampling, elicitation and
 roots, or a URL-mode elicitation, or one the client never declared it supports — is reported as an
