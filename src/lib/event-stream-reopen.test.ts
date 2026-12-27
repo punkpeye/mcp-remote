@@ -275,6 +275,32 @@ describe('Feature: Reopening the stream the server pushes notifications down', (
     expect(opens).toEqual([null, 'event-1', 'event-1'])
   })
 
+  it('Scenario: losing the stream of a subscription being repeated on a new session does not open a second event stream', async () => {
+    // Given a client with a subscription, and a server that has ended the session
+    await connect()
+    fromClient({ id: 2, method: 'resources/subscribe', params: { uri: 'file:///orders' } })
+    await elapse()
+    const answer = eventStream()
+    answerRequest = (message, sessionId) => {
+      if (sessionId === 'session-1') return new Response(null, { status: 404 })
+      return message.method === 'resources/subscribe' ? answer.response : Response.json({ jsonrpc: '2.0', id: message.id, result: {} })
+    }
+    fromClient({ id: 3, method: 'tools/list' })
+    await elapse()
+
+    // When the repeated subscription is answered on a stream the client may resume, which drops and cannot be resumed
+    answer.prime('event-1')
+    await elapse()
+    answerGet = refusal(400)
+    answer.cut()
+    await elapse(3_000)
+    answerGet = openStream
+    await elapse(10 * 60_000)
+
+    // Then the event stream of the new session, which never dropped, is left alone
+    expect(opens).toEqual([null, null, 'event-1', 'event-1'])
+  })
+
   it('Scenario: a 2026-07-28 server is not asked for a stream that era does not have', async () => {
     // Given a server whose notifications arrive on a subscription, answered on a stream the client may resume
     const subscription = eventStream()
