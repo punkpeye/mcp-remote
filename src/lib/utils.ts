@@ -616,10 +616,14 @@ function createMessageTransformer({
     pendingRequests.delete(id)
   }
 
+  /** The request held against `id`, from its arrival until its answer */
+  const held = (id: string | number) => pendingRequests.get(id)
+
   return {
     interceptRequest,
     interceptResponse,
     release,
+    held,
   }
 }
 
@@ -685,6 +689,8 @@ export function mcpProxy({
   const subscribedResources = new Set<string>()
   /** The minimum log level the client asked for, which the modern era carries per request instead. */
   let requestedLogLevel: string | undefined
+  /** The two above being set on a new legacy session. What the client sends next waits for it. */
+  let sessionStateReplay: Promise<void> | null = null
   /** Reopens the change-notification stream against a filter that has changed. */
   let refreshSubscription: (() => void) | undefined
   /** The stream currently open, if any, so a filter change can end it rather than leave it running. */
@@ -751,6 +757,9 @@ export function mcpProxy({
    */
   const pendingRequests = new Map<string | number, Message>()
 
+  /** Requests the client has cancelled, which must not be sent a second time */
+  const cancelledRequests = new WeakSet<Message>()
+
   /**
    * How each modern request in flight can be cancelled, keyed by the client's id.
    *
@@ -810,6 +819,13 @@ export function mcpProxy({
       // proxy's own probe never gets here - its id is settled before the transformer sees it
       const describesServer = req.method === 'initialize' || req.method === 'server/discover'
       if (describesServer && res.result !== undefined) return { ...res, result: withLocalInstructions(res.result) }
+
+      // Noted once the server has agreed, so that a new session is not asked for what the old one refused
+      if (res.result !== undefined) {
+        if (req.method === 'resources/subscribe') subscribedResources.add(req.params.uri)
+        if (req.method === 'resources/unsubscribe') subscribedResources.delete(req.params.uri)
+        if (req.method === 'logging/setLevel') requestedLogLevel = req.params.level
+      }
 
       if (req.method !== 'tools/list') return res
       // Not every answer to tools/list carries a tool list: a JSON-RPC error response has no
@@ -874,7 +890,11 @@ export function mcpProxy({
 
     // The client stops waiting on a request when it cancels it, and the server is not meant to answer
     // it, so nothing owes the client an answer for it any more
-    if (message.method === 'notifications/cancelled') pendingRequests.delete(message.params?.requestId)
+    if (message.method === 'notifications/cancelled') {
+      pendingRequests.delete(message.params?.requestId)
+      const cancelled = messageTransformer.held(message.params?.requestId)
+      if (cancelled) cancelledRequests.add(cancelled)
+    }
 
     debugLog('Local → Remote message', {
       method: message.method,
@@ -1363,7 +1383,7 @@ export function mcpProxy({
       }
 
       const request = build(id)
-      transportToServer.send(request, { headers: mirroredParams(request) }).catch((error) => {
+      transportToServer.send(request, { headers: mirroredParams(request), onRequestStreamEnd: noteRequestStreamEnd }).catch((error) => {
         release()
         reject(error)
       })
@@ -1763,10 +1783,34 @@ export function mcpProxy({
     // notification, so without it the server could no longer push to the client.
     await transportToServer.send({ jsonrpc: '2.0', method: 'notifications/initialized' })
 
-    // The client is never told any of this happened, so whatever the server kept
-    // per session - subscriptions, roots, progress tokens - is quietly gone. The
-    // spec mandates the new session anyway; there is no way to replay that state.
+    // The client is never told any of this happened, so what it had set on the old
+    // session is set again on its behalf. Progress tokens cannot be: the requests
+    // they belong to went with that session.
+    if (era?.era !== 'modern') sessionStateReplay = replaySessionState()
+
     log(`Re-established session ${transportToServer.sessionId ?? '(none)'} after server expiry`)
+  }
+
+  /**
+   * Sets the client's subscriptions and log level on a session that has just replaced another.
+   *
+   * What the server refuses, or does not answer in time, is only logged: the client has no request
+   * open that could be answered with an error, and the rest of the session works without it.
+   */
+  async function replaySessionState() {
+    const requests: Message[] = [...subscribedResources].map((uri) => ({ method: 'resources/subscribe', params: { uri } }))
+    if (requestedLogLevel !== undefined) requests.push({ method: 'logging/setLevel', params: { level: requestedLogLevel } })
+
+    await Promise.all(
+      requests.map(async (request) => {
+        try {
+          const response = await askRemote((id) => ({ jsonrpc: '2.0', id, ...request }), LIFECYCLE_BARRIER_TIMEOUT_MS)
+          if (response.error) throw new Error(JSON.stringify(response.error))
+        } catch (error) {
+          log(`Could not repeat ${request.method} ${JSON.stringify(request.params)} on the new session: ${(error as Error).message}`)
+        }
+      }),
+    )
   }
 
   /**
@@ -1962,6 +2006,10 @@ export function mcpProxy({
       await sessionResumption
     }
 
+    // A call may cause an update the client is subscribed to, and an unsubscribe has to come after the
+    // subscribe it undoes. Answers go straight through: the server may need one before it goes on
+    if (sessionStateReplay && message.method !== undefined) await sessionStateReplay
+
     const awaitsAnswer = message.method !== undefined && message.id !== undefined && message.id !== null
     if (awaitsAnswer) pendingRequests.set(message.id!, message)
 
@@ -2002,6 +2050,9 @@ export function mcpProxy({
           headers: mirroredParams(message),
         }
       : undefined
+
+    // The session this names, if any. Another one may have taken its place by the time the server refuses it
+    const namedSession = transportToServer.sessionId
 
     try {
       await transportToServer.send(outgoing, sendOptions)
@@ -2053,10 +2104,19 @@ export function mcpProxy({
         return
       }
 
+      // While a new session is being opened, the server refuses the requests around the one that
+      // found out as well: with a 404 if they still name the old one, with a 400 if they name none.
+      // They are owed the new session too, also when the refusal arrives after it has been opened.
+      const replaced = transportToServer.sessionId !== undefined && transportToServer.sessionId !== namedSession
+      const refused = error instanceof SdkHttpError && (error.status === 404 || error.status === 400)
+      const owedNewSession = awaitsAnswer && refused && (replaced || reinitInFlight !== null)
+      // One that has been replaced is not one to replace again
+      const expired = isSessionExpired(error as Error) && !replaced
+
       // Re-initializing in response to a failed initialize would loop. And a session that is gone
       // because this proxy is closing - its DELETE is on the way - is not one to open again: nobody
       // would ever end the new one.
-      if (!isSessionExpired(error as Error) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
+      if (!(owedNewSession || expired) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
         onServerError(error as Error)
         replyWithError(message, error as Error)
         return
@@ -2066,14 +2126,25 @@ export function mcpProxy({
       debugLog('Remote session expired', { id: message.id, method: message.method })
 
       try {
-        await reinitializeSession()
+        // If it can't be opened, a request that waited for it fails with the refusal of its own
+        if (owedNewSession) await reinitInFlight?.catch(() => Promise.reject(error))
+        else await reinitializeSession()
+        await sessionStateReplay
+        // Nobody is left to hear the answer, and the new session is about to end as well
+        if (remoteTransportsClosing.has(transportToServer)) throw error
+        // Sending this again would run what the client has cancelled
+        if (cancelledRequests.has(message)) {
+          messageTransformer.release(message.id!, message)
+          return
+        }
         // Back on the books for the retry, whose stream can end without an answer like the first one
         if (awaitsAnswer) pendingRequests.set(message.id!, message)
         await transportToServer.send(message, sendOptions)
       } catch (retryError) {
         if (awaitsAnswer) pendingRequests.delete(message.id!)
         onServerError(retryError as Error)
-        replyWithError(message, retryError as Error)
+        if (cancelledRequests.has(message)) messageTransformer.release(message.id!, message)
+        else replyWithError(message, retryError as Error)
       }
     }
   }
