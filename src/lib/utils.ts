@@ -1920,6 +1920,9 @@ export function mcpProxy({
         }
       : undefined
 
+    // The session this names, if any. Another one may have taken its place by the time the server refuses it
+    const namedSession = transportToServer.sessionId
+
     try {
       await transportToServer.send(outgoing, sendOptions)
       if (message.method === 'initialize') scheduleInitializeTimeout(message)
@@ -1972,18 +1975,17 @@ export function mcpProxy({
 
       // While a new session is being opened, the server refuses the requests around the one that
       // found out as well: with a 404 if they still name the old one, with a 400 if they name none.
-      // They are owed the new session too.
+      // They are owed the new session too, also when the refusal arrives after it has been opened.
+      const replaced = transportToServer.sessionId !== undefined && transportToServer.sessionId !== namedSession
       const refused = error instanceof SdkHttpError && (error.status === 404 || error.status === 400)
-      const newSession = awaitsAnswer && refused ? reinitInFlight : null
+      const owedNewSession = awaitsAnswer && refused && (replaced || reinitInFlight !== null)
+      // One that has been replaced is not one to replace again
+      const expired = isSessionExpired(error as Error) && !replaced
 
       // Re-initializing in response to a failed initialize would loop. And a session that is gone
       // because this proxy is closing - its DELETE is on the way - is not one to open again: nobody
       // would ever end the new one.
-      if (
-        !(newSession || isSessionExpired(error as Error)) ||
-        message.method === 'initialize' ||
-        remoteTransportsClosing.has(transportToServer)
-      ) {
+      if (!(owedNewSession || expired) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
         onServerError(error as Error)
         replyWithError(message, error as Error)
         return
@@ -1994,7 +1996,8 @@ export function mcpProxy({
 
       try {
         // If it can't be opened, a request that waited for it fails with the refusal of its own
-        await (newSession?.catch(() => Promise.reject(error)) ?? reinitializeSession())
+        if (owedNewSession) await reinitInFlight?.catch(() => Promise.reject(error))
+        else await reinitializeSession()
         // Nobody is left to hear the answer, and the new session is about to end as well
         if (remoteTransportsClosing.has(transportToServer)) throw error
         // Sending this again would run what the client has cancelled

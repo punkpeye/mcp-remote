@@ -116,6 +116,8 @@ describe('Feature: Replacing a session the server has dropped', () => {
     ['for naming none, while the new one is being opened', 30, 10, 400],
     ['for naming none, just before the handshake is over', 30, 85, 400],
     ['for naming none, with a 404', 30, 10, 404],
+    ['for naming the old session, after the new one has been opened', 0, 300, 404],
+    ['for naming none, after the new one has been opened', 30, 300, 400],
   ])('Scenario: a second request is refused %s', async (_, sentAfter, refusedAfter, status) => {
     refusalWithoutId = status
     latency = { 3: refusedAfter }
@@ -130,12 +132,8 @@ describe('Feature: Replacing a session the server has dropped', () => {
     expect(sessions).toBe(2)
   })
 
-  it.each([
-    ['a 500, while the new session is being opened', 500, 10],
-    ['a 400, after the new session has been opened', 400, 300],
-  ])('Scenario: a second request is refused with %s', async (_, status, refusedAfter) => {
-    refusalWithoutId = status
-    latency = { 3: refusedAfter }
+  it('Scenario: a second request is refused with a 500, while the new session is being opened', async () => {
+    refusalWithoutId = 500
     fromClient({ id: 2, method: 'tools/list' })
     await elapse(30)
     fromClient({ id: 3, method: 'tools/list' })
@@ -206,14 +204,18 @@ describe('Feature: Replacing a session the server has dropped', () => {
     expect(sessions).toBe(2)
   })
 
-  it('Scenario: the old session refuses an answer of the client', async () => {
-    latency = { 0: 50 }
+  it.each([
+    ['while the new one is being opened', 50],
+    ['after the new one has been opened', 300],
+  ])('Scenario: the old session refuses an answer of the client %s', async (_, refusedAfter) => {
+    latency = { 0: refusedAfter }
     fromClient({ id: 2, method: 'tools/list' })
     fromClient({ id: 0, result: { action: 'accept' } })
     await elapse(1000)
 
     // Then the new one does not get it, where it could pass for an answer to a question of its own
     expect(reached).toEqual(['session-2: tools/list'])
+    expect(sessions).toBe(2)
   })
 
   it.each([
