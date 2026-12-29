@@ -606,10 +606,14 @@ function createMessageTransformer({
     pendingRequests.delete(id)
   }
 
+  /** The request held against `id`, from its arrival until its answer */
+  const held = (id: string | number) => pendingRequests.get(id)
+
   return {
     interceptRequest,
     interceptResponse,
     release,
+    held,
   }
 }
 
@@ -743,6 +747,9 @@ export function mcpProxy({
    */
   const pendingRequests = new Map<string | number, Message>()
 
+  /** Requests the client has cancelled, which must not be sent a second time */
+  const cancelledRequests = new WeakSet<Message>()
+
   /**
    * How each modern request in flight can be cancelled, keyed by the client's id.
    *
@@ -862,7 +869,11 @@ export function mcpProxy({
 
     // The client stops waiting on a request when it cancels it, and the server is not meant to answer
     // it, so nothing owes the client an answer for it any more
-    if (message.method === 'notifications/cancelled') pendingRequests.delete(message.params?.requestId)
+    if (message.method === 'notifications/cancelled') {
+      pendingRequests.delete(message.params?.requestId)
+      const cancelled = messageTransformer.held(message.params?.requestId)
+      if (cancelled) cancelledRequests.add(cancelled)
+    }
 
     debugLog('Local → Remote message', {
       method: message.method,
@@ -1946,6 +1957,9 @@ export function mcpProxy({
         }
       : undefined
 
+    // The session this names, if any. Another one may have taken its place by the time the server refuses it
+    const namedSession = transportToServer.sessionId
+
     try {
       await transportToServer.send(outgoing, sendOptions)
       if (message.method === 'initialize') scheduleInitializeTimeout(message)
@@ -1996,10 +2010,19 @@ export function mcpProxy({
         return
       }
 
+      // While a new session is being opened, the server refuses the requests around the one that
+      // found out as well: with a 404 if they still name the old one, with a 400 if they name none.
+      // They are owed the new session too, also when the refusal arrives after it has been opened.
+      const replaced = transportToServer.sessionId !== undefined && transportToServer.sessionId !== namedSession
+      const refused = error instanceof SdkHttpError && (error.status === 404 || error.status === 400)
+      const owedNewSession = awaitsAnswer && refused && (replaced || reinitInFlight !== null)
+      // One that has been replaced is not one to replace again
+      const expired = isSessionExpired(error as Error) && !replaced
+
       // Re-initializing in response to a failed initialize would loop. And a session that is gone
       // because this proxy is closing - its DELETE is on the way - is not one to open again: nobody
       // would ever end the new one.
-      if (!isSessionExpired(error as Error) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
+      if (!(owedNewSession || expired) || message.method === 'initialize' || remoteTransportsClosing.has(transportToServer)) {
         onServerError(error as Error)
         replyWithError(message, error as Error)
         return
@@ -2009,15 +2032,25 @@ export function mcpProxy({
       debugLog('Remote session expired', { id: message.id, method: message.method })
 
       try {
-        await reinitializeSession()
+        // If it can't be opened, a request that waited for it fails with the refusal of its own
+        if (owedNewSession) await reinitInFlight?.catch(() => Promise.reject(error))
+        else await reinitializeSession()
         await sessionStateReplay
+        // Nobody is left to hear the answer, and the new session is about to end as well
+        if (remoteTransportsClosing.has(transportToServer)) throw error
+        // Sending this again would run what the client has cancelled
+        if (cancelledRequests.has(message)) {
+          messageTransformer.release(message.id!, message)
+          return
+        }
         // Back on the books for the retry, whose stream can end without an answer like the first one
         if (awaitsAnswer) pendingRequests.set(message.id!, message)
         await transportToServer.send(message, sendOptions)
       } catch (retryError) {
         if (awaitsAnswer) pendingRequests.delete(message.id!)
         onServerError(retryError as Error)
-        replyWithError(message, retryError as Error)
+        if (cancelledRequests.has(message)) messageTransformer.release(message.id!, message)
+        else replyWithError(message, retryError as Error)
       }
     }
   }
