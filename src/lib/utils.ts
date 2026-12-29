@@ -943,6 +943,8 @@ export function mcpProxy({
     const refusedCall = (_message as any).error?.code === HEADER_MISMATCH_ERROR_CODE ? pendingRequests.get(incomingId) : undefined
     if (refusedCall?.method === 'tools/call' && isModernHttpRequest(refusedCall) && !resentCalls.has(refusedCall)) {
       resentCalls.add(refusedCall)
+      // It may have come on a stream, and the end of that must not pass for an answer that got lost
+      modernRequestAborts.get(incomingId)?.abort()
       void refreshParamHeaders(refusedCall).then((changed) => {
         // Cancelled while the list was on its way
         if (pendingRequests.get(incomingId) !== refusedCall) return

@@ -100,6 +100,7 @@ describe('Feature: Calling a tool that wants arguments mirrored through the prox
   /** The header the server checks against `arguments.region`. */
   let checkedHeader: string
   let answerCall: (message: any) => object
+  let refuse: (body: object) => Response
   let beforeList: () => Promise<void>
 
   /** A 2026-07-28 server, which refuses a call whose header and body disagree. */
@@ -107,7 +108,7 @@ describe('Feature: Calling a tool that wants arguments mirrored through the prox
     const request = new Request(input, init)
     const message = (await request.json()) as any
     requests.push({ message, headers: request.headers })
-    const answer = (body: object, status = 200) => Response.json({ jsonrpc: '2.0', id: message.id, ...body }, { status })
+    const answer = (body: object) => Response.json({ jsonrpc: '2.0', id: message.id, ...body })
 
     if (message.method === 'server/discover') return answer({ result: { supportedVersions: [VERSION], capabilities: { tools: {} } } })
     if (message.method === 'tools/list') {
@@ -117,7 +118,7 @@ describe('Feature: Calling a tool that wants arguments mirrored through the prox
       return answer({ result: { resultType: 'complete', tools: pages[page], nextCursor } })
     }
     if (request.headers.get(checkedHeader) !== message.params.arguments.region) {
-      return answer({ error: { code: -32020, message: `${checkedHeader} does not match the body` } }, 400)
+      return refuse({ jsonrpc: '2.0', id: message.id, error: { code: -32020, message: `${checkedHeader} does not match the body` } })
     }
     return answer({ result: answerCall(message) })
   }) as typeof fetch
@@ -153,6 +154,7 @@ describe('Feature: Calling a tool that wants arguments mirrored through the prox
     pages = [[sql()]]
     checkedHeader = 'Mcp-Param-Region'
     answerCall = () => ({ resultType: 'complete', content: [] })
+    refuse = (body) => Response.json(body, { status: 400 })
     beforeList = async () => {}
   })
 
@@ -205,6 +207,19 @@ describe('Feature: Calling a tool that wants arguments mirrored through the prox
     expect(await answerTo('call')).toHaveProperty('result')
     expect(sent('tools/call')).toHaveLength(2)
     expect(sent('tools/list')).toHaveLength(2)
+    expect(sendToClient).toHaveBeenCalledTimes(2)
+  })
+
+  it('Scenario: A refusal that arrives on an event stream is looked up as well', async () => {
+    // Given a server that has begun to stream its answer before it compares the headers
+    refuse = (body) => new Response(`data: ${JSON.stringify(body)}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+    await connectBridged()
+
+    fromClient(call)
+
+    // Then the end of that stream is not reported to the client as an answer that got lost
+    expect(await answerTo('call')).toHaveProperty('result')
+    expect(sent('tools/call')).toHaveLength(2)
     expect(sendToClient).toHaveBeenCalledTimes(2)
   })
 
