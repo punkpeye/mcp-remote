@@ -14,7 +14,11 @@ const eventStream = () => {
   const body = new ReadableStream<Uint8Array>({ start: (c) => void (controller = c) })
   return {
     response: new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
-    push: (method: string) => controller.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method })}\n\n`)),
+    push: (message: object) => {
+      // What is sent down a stream that is gone reaches nobody
+      if (controller.desiredSize === null) return
+      controller.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', ...message })}\n\n`))
+    },
     /** An event with an id and no data, which makes the stream one the client may resume. */
     prime: (eventId: string) => controller.enqueue(encoder.encode(`id: ${eventId}\ndata:\n\n`)),
     // What undici reports when the connection under a response body goes away
@@ -43,20 +47,27 @@ describe('Feature: Reopening the stream the server pushes notifications down', (
   let opens: (string | null)[]
   let sessions: number
   /** What the server does with a GET, and with a request other than `initialize`. */
-  let answerGet: () => Response | Promise<Response>
+  let answerGet: (signal: AbortSignal) => Response | Promise<Response>
   let answerRequest: (message: Rpc, sessionId: string | null) => Response
 
-  const openStream = () => {
+  const openStream = (signal: AbortSignal) => {
     const stream = eventStream()
     streams.push(stream)
+    // The body of a real response fails as well when its request is aborted
+    signal.addEventListener('abort', stream.cut)
     return stream.response
+  }
+  /** Allows one stream, as the SDK's own server does per session. */
+  const openOneStream = (signal: AbortSignal) => {
+    answerGet = refusal(409)
+    return openStream(signal)
   }
 
   const serverFetch = (async (input, init) => {
     const request = new Request(input, init)
     if (request.method === 'GET') {
       opens.push(request.headers.get('last-event-id'))
-      return answerGet()
+      return answerGet(init!.signal!)
     }
     const message = (await request.json()) as Rpc
     if (message.id === undefined) return new Response(null, { status: 202 })
@@ -124,7 +135,7 @@ describe('Feature: Reopening the stream the server pushes notifications down', (
 
     // Then there is one new stream, and what the server pushes down it reaches the client
     expect(streams).toHaveLength(2)
-    streams[1].push('notifications/tools/list_changed')
+    streams[1].push({ method: 'notifications/tools/list_changed' })
     await elapse()
     expect(received('notifications/tools/list_changed')).toHaveLength(1)
   })
@@ -216,6 +227,115 @@ describe('Feature: Reopening the stream the server pushes notifications down', (
     // Then the stream that came with it is the only new one
     expect(sessions).toBe(2)
     expect(streams).toHaveLength(2)
+  })
+
+  it.each([
+    ['before the transport asks for it again', 100],
+    ['after the transport has asked for it once', 1_200],
+  ])('Scenario: a session replaced %s gets one stream', async (_, downFor) => {
+    // Given a server that is back from a restart before the transport gives up on the stream
+    await connect()
+    answerGet = unreachable
+    streams[0].cut()
+    await elapse(downFor)
+    const asked = opens.length
+
+    // When a request finds the session gone, and a new one is set up
+    answerGet = openOneStream
+    answerRequest = (message, sessionId) =>
+      sessionId === 'session-1' ? new Response(null, { status: 404 }) : Response.json({ jsonrpc: '2.0', id: message.id, result: {} })
+    fromClient({ id: 2, method: 'tools/list' })
+    await elapse(10 * 60_000)
+
+    // Then the server is asked for the stream that comes with it, and for no other
+    expect(sessions).toBe(2)
+    expect(opens).toHaveLength(asked + 1)
+
+    // And that one still comes back when it is lost
+    answerGet = unreachable
+    streams[1].cut()
+    await elapse(60_000)
+    answerGet = openStream
+    await elapse(30_000)
+    expect(streams).toHaveLength(3)
+  })
+
+  it('Scenario: a session that has been replaced is not listened to any more', async () => {
+    // Given a server of several instances, where one still has the session that another does not know
+    await connect()
+    answerRequest = (message, sessionId) =>
+      sessionId === 'session-1' ? new Response(null, { status: 404 }) : Response.json({ jsonrpc: '2.0', id: message.id, result: {} })
+    fromClient({ id: 2, method: 'tools/list' })
+    await elapse()
+    expect(streams).toHaveLength(2)
+
+    // When each of them pushes the same change
+    for (const stream of streams) stream.push({ method: 'notifications/tools/list_changed' })
+    await elapse()
+
+    // Then the client hears of it once
+    expect(received('notifications/tools/list_changed')).toHaveLength(1)
+  })
+
+  it('Scenario: a stream that outlives its session is not asked for again', async () => {
+    // Given a session replaced while the instance that opened it is still up
+    await connect()
+    answerGet = openOneStream
+    answerRequest = (message, sessionId) =>
+      sessionId === 'session-1' ? new Response(null, { status: 404 }) : Response.json({ jsonrpc: '2.0', id: message.id, result: {} })
+    fromClient({ id: 2, method: 'tools/list' })
+    await elapse()
+    expect(streams).toHaveLength(2)
+
+    // When that instance goes away
+    streams[0].cut()
+    await elapse(10 * 60_000)
+
+    // Then the server is asked for nothing beyond the stream of the new session
+    expect(opens).toHaveLength(2)
+  })
+
+  it('Scenario: a stream the server has not answered yet is given up without an error', async () => {
+    // Given a server that sends no headers before it has something to push
+    answerGet = (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+    await connect()
+
+    // When the session is replaced
+    answerRequest = (message, sessionId) =>
+      sessionId === 'session-1' ? new Response(null, { status: 404 }) : Response.json({ jsonrpc: '2.0', id: message.id, result: {} })
+    fromClient({ id: 2, method: 'tools/list' })
+    await elapse()
+    expect(opens).toHaveLength(2)
+
+    // Then what the proxy did itself is not reported as an error from the server
+    const logged = vi.mocked(console.error).mock.calls.flat()
+    expect(logged.filter((part) => part instanceof Error && part.name === 'AbortError')).toEqual([])
+  })
+
+  it('Scenario: replacing a session leaves a request that is still being answered on it alone', async () => {
+    // Given a request whose stream dropped, and was resumed
+    await connect()
+    const answer = eventStream()
+    answerRequest = () => answer.response
+    fromClient({ id: 2, method: 'tools/call', params: { name: 'slow' } })
+    await elapse()
+    answer.prime('event-1')
+    await elapse()
+    answer.cut()
+    await elapse(1_000)
+    expect(opens).toEqual([null, 'event-1'])
+
+    // When another request finds the session gone, and the answer to the first arrives after that
+    answerRequest = (message, sessionId) =>
+      sessionId === 'session-1' ? new Response(null, { status: 404 }) : Response.json({ jsonrpc: '2.0', id: message.id, result: {} })
+    fromClient({ id: 3, method: 'tools/list' })
+    await elapse()
+    expect(sessions).toBe(2)
+    streams[1].push({ id: 2, result: { content: [] } })
+    await elapse()
+
+    // Then the client gets it
+    expect(sendToClient).toHaveBeenCalledWith(expect.objectContaining({ id: 2, result: { content: [] } }))
   })
 
   it('Scenario: a server that wants a sign-in is not asked again', async () => {
