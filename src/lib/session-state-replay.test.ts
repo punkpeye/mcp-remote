@@ -161,6 +161,46 @@ describe('Feature: Giving a new session what the client had set on the old one',
     )
   })
 
+  it('Scenario: two calls the old session refuses both wait until the new one has its state', async () => {
+    // Given a server that takes a second to subscribe the new session
+    await ask('resources/subscribe', { uri: 'file:///orders' })
+    sessions.clear()
+    intercept = async (message) => {
+      if (message.method === 'resources/subscribe') await new Promise((resolve) => setTimeout(resolve, 1_000))
+      return undefined
+    }
+
+    // When the client makes two calls at once that change the resource
+    const answers = await Promise.all([ask('tools/call', { name: 'add_order' }), ask('tools/call', { name: 'add_order' })])
+    await elapse(1_000)
+    await elapse()
+
+    // Then neither overtakes the subscription, so the client hears of both changes
+    answers.forEach((answer) => expect(answer()).toHaveProperty('result'))
+    expect(updates()).toHaveLength(2)
+    expect(opened).toBe(2)
+  })
+
+  it('Scenario: a call the client cancels meanwhile is not sent again', async () => {
+    // Given a call that waits for a server that takes a second to subscribe the new session
+    await ask('resources/subscribe', { uri: 'file:///orders' })
+    sessions.clear()
+    intercept = async (message) => {
+      if (message.method === 'resources/subscribe') await new Promise((resolve) => setTimeout(resolve, 1_000))
+      return undefined
+    }
+    await ask('tools/call', { name: 'add_order' })
+
+    // When the client cancels it before that is done
+    clientTransport.onmessage!({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: lastId } } as never)
+    await elapse(1_000)
+    await elapse()
+
+    // Then the new session does not run it
+    expect(sessions.get('session-2')!.uris).toEqual(new Set(['file:///orders']))
+    expect(sessions.get('session-2')!.methods).not.toContain('tools/call')
+  })
+
   it('Scenario: an unsubscribe that arrives meanwhile has the last word', async () => {
     // Given a server that takes a second to subscribe the new session
     await ask('resources/subscribe', { uri: 'file:///orders' })
