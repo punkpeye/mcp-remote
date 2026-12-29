@@ -2521,6 +2521,36 @@ describe('Feature: MCP Proxy', () => {
       expect(transportToClient.send).not.toHaveBeenCalledWith(expect.objectContaining({ id: handshake.id }))
     })
 
+    it('Scenario: Give the new session the subscriptions and the log level the old one had', async () => {
+      // Given a client that subscribed to a resource and set the log level
+      const sent: any[] = []
+      const transportToClient = clientTransport()
+      const transportToServer = sseServerTransport(sent)
+      mcpProxy({ transportToClient, transportToServer, ignoredTools: [] })
+      const setUp = [
+        { method: 'initialize', id: '1', params: { clientInfo: { name: 'Test Client', version: '1.0.0' } } },
+        { method: 'resources/subscribe', id: '2', params: { uri: 'file:///orders' } },
+        { method: 'logging/setLevel', id: '3', params: { level: 'debug' } },
+      ]
+      for (const request of setUp) {
+        transportToClient.onmessage?.({ jsonrpc: '2.0' as const, ...request } as any)
+        transportToServer.onmessage?.({ jsonrpc: '2.0', id: request.id, result: {} } as any)
+      }
+
+      // When the stream comes back on a new session, and the client itself sends nothing
+      transportToServer.onStreamReconnect()
+      setTimeout(() => (transportToServer._endpoint = new URL(NEW_ENDPOINT)), 10)
+
+      // Then both are set on it once the handshake is over
+      await vi.waitFor(() => expect(sent.filter((m) => m.sentTo === NEW_ENDPOINT)).toHaveLength(4))
+      expect(sent.slice(-4).map(({ method, params }) => [method, params?.uri ?? params?.level])).toEqual([
+        ['initialize', undefined],
+        ['notifications/initialized', undefined],
+        ['resources/subscribe', 'file:///orders'],
+        ['logging/setLevel', 'debug'],
+      ])
+    })
+
     it('Scenario: Hold a request that arrives mid-handshake', async () => {
       const sent: any[] = []
       const transportToClient = clientTransport()
@@ -3862,6 +3892,33 @@ describe('Feature: Bridging the modern surfaces a 2025-era client has never hear
     expect(serverSent.find((message) => message.method === 'subscriptions/listen').params.notifications.resourceSubscriptions).toEqual([
       'file:///a',
     ])
+  })
+
+  it('Scenario: A session that is replaced is not sent the methods the era retired', async () => {
+    // Given a client whose subscription and log level this proxy looks after
+    const clientSent: any[] = []
+    const serverSent: any[] = []
+    const transportToClient = clientTransport(clientSent)
+    const transportToServer = serverTransport(serverSent, (message: any) => {
+      if (message.method === 'server/discover') return { jsonrpc: '2.0', id: message.id, result: discoverResult({ resources: {} }) }
+      return message.method === 'initialize' ? { jsonrpc: '2.0', id: message.id, result: {} } : undefined
+    })
+    mcpProxy({ transportToClient, transportToServer, ignoredTools: [], protocolMode: 'auto' })
+    transportToClient.onmessage?.(INITIALIZE as any)
+    await vi.waitFor(() => expect(clientSent).toHaveLength(1))
+    transportToClient.onmessage?.({ jsonrpc: '2.0', method: 'resources/subscribe', id: 'sub-1', params: { uri: 'file:///a' } } as any)
+    transportToClient.onmessage?.({ jsonrpc: '2.0', method: 'logging/setLevel', id: 'log-1', params: { level: 'debug' } } as any)
+
+    // When the stream comes back on a new session, and the server accepts a handshake as well
+    ;(transportToServer as any).onStreamReconnect?.()
+    ;(transportToServer as any)._endpoint = new URL('http://server.example/messages/?session_id=new')
+    transportToClient.onmessage?.({ jsonrpc: '2.0', method: 'tools/list', id: 'list-1', params: {} } as any)
+
+    await vi.waitFor(() => expect(serverSent.filter((message) => message.method === 'tools/list')).toHaveLength(1))
+
+    // Then the subscription is still the business of the listen stream alone
+    expect(serverSent.map((message) => message.method)).toContain('notifications/initialized')
+    expect(serverSent.filter((message) => /^(resources|logging)\//.test(message.method))).toEqual([])
   })
 
   it('Scenario: A log level set once is carried on every request after it', async () => {
