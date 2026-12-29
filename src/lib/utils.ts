@@ -513,6 +513,33 @@ const isReconnectionExhausted = (error: Error) => error.message.startsWith('Maxi
 const mayOpenStreamLater = (error: unknown) =>
   error instanceof SdkHttpError ? error.status === 409 || error.status === 429 || error.status >= 500 : error instanceof TypeError
 
+/**
+ * Makes the event stream of a Streamable HTTP transport one that can be closed.
+ *
+ * The SDK opens that stream by itself, and ends it only along with the transport. The stream of a request
+ * can be given a signal, which also ends the attempts to get it back. Both are opened by the same private
+ * method, so that is wrapped here to give the event stream a signal as well.
+ *
+ * @returns Closes the event stream there is, or that the SDK is asking for again, but not a later one
+ */
+function closableEventStream(transport: StreamableHTTPClientTransport): () => void {
+  const sdk = transport as unknown as { _startOrAuthSse: (options: { requestSignal?: AbortSignal }, ...rest: unknown[]) => Promise<void> }
+  const openStream = sdk._startOrAuthSse
+  let current = new AbortController()
+
+  sdk._startOrAuthSse = (options, ...rest) => {
+    // The stream of a request comes with this key even if it has no signal, and must not get this one: the
+    // SDK does not tell when a stream it was told to close has ended, so the request would wait forever
+    const isEventStream = !('requestSignal' in options)
+    return openStream.call(transport, isEventStream ? { ...options, requestSignal: current.signal } : options, ...rest)
+  }
+
+  return () => {
+    current.abort()
+    current = new AbortController()
+  }
+}
+
 /** How long to wait before reopening a change-notification stream that ended. */
 const SUBSCRIPTION_REOPEN_DELAY_MS = 2_000
 
@@ -746,6 +773,8 @@ export function mcpProxy({
   let reauthorizeInFlight: Promise<void> | null = null
   /** In-flight recovery from a reconnected stream. See `onStreamReconnect` below. */
   let sessionResumption: Promise<void> | null = null
+  /** Closes the stream the server pushes notifications down, on a transport that has one next to its requests. */
+  const closeEventStream = transportToServer instanceof StreamableHTTPClientTransport ? closableEventStream(transportToServer) : undefined
   /** The stream the SDK last gave up on, and whether a request was waiting on it. See `transportToServer.onerror` below. */
   let abandonedStream: { belongsToRequest: boolean } | undefined
   /**
@@ -1106,6 +1135,8 @@ export function mcpProxy({
 
   transportToClient.onerror = onClientError
   transportToServer.onerror = (error) => {
+    // A stream the proxy itself closed before the server had answered
+    if (error.name === 'AbortError') return
     onServerError(error)
     // The 2026-07-28 era has no such stream: its notifications arrive on a subscription
     if (!(transportToServer instanceof StreamableHTTPClientTransport) || era?.era === 'modern' || !isReconnectionExhausted(error)) return
@@ -1751,6 +1782,10 @@ export function mcpProxy({
     if (!lastInitialize) {
       throw new Error('no initialize request was seen, cannot re-establish the session')
     }
+
+    // The new session comes with an event stream of its own. Left alone, the SDK would ask for the old
+    // one again under the new id, and a server that still has the old session would go on pushing down it
+    closeEventStream?.()
 
     // Must be cleared before we send, or the transport re-attaches the dead id
     // and the server 404s the handshake too. The SDK exposes sessionId read-only.
