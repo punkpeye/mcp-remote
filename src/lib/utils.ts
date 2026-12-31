@@ -3398,6 +3398,20 @@ async function readTextFile(filePath: string): Promise<string> {
 }
 
 /**
+ * Sets a header, replacing any earlier entry whose name differs only in case.
+ *
+ * Header names are case-insensitive: with both spellings kept, `fetch` sends the two values joined
+ * into one, which for `Authorization` is a credential the server refuses.
+ */
+function setHeader(headers: Record<string, string>, name: string, value: string): void {
+  const lower = name.toLowerCase()
+  for (const existing of Object.keys(headers)) {
+    if (existing !== name && existing.toLowerCase() === lower) delete headers[existing]
+  }
+  headers[name] = value
+}
+
+/**
  * Reads headers from a file, one `Name: value` per line, `#` for comments.
  *
  * A file exists to keep credentials out of the process arguments, where every other user on the
@@ -3427,7 +3441,7 @@ async function readHeaderFile(filePath: string): Promise<Record<string, string>>
       log(`Warning: ignoring line ${index + 1} of ${filePath}, which is not in Name:Value form`)
       return
     }
-    headers[parsed.name] = parsed.value
+    setHeader(headers, parsed.name, parsed.value)
   })
 
   log(`Loaded ${Object.keys(headers).length} header(s) from ${filePath}`)
@@ -3491,14 +3505,16 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
       const parsed = parseHeaderLine(value)
       // Never the argument itself: a header that failed to parse is usually one whose value
       // contains something unexpected, and the value is a credential more often than not.
-      if (parsed) headers[parsed.name] = parsed.value
+      if (parsed) setHeader(headers, parsed.name, parsed.value)
       else log('Warning: ignoring a --header argument that is not in Name:Value form')
       args.splice(i, 2)
       // Do not increment i, as the array has shifted
       continue
     }
     if (args[i] === '--header-file' && i < args.length - 1) {
-      Object.assign(headers, await readHeaderFile(args[i + 1]))
+      for (const [name, value] of Object.entries(await readHeaderFile(args[i + 1]))) {
+        setHeader(headers, name, value)
+      }
       args.splice(i, 2)
       continue
     }
