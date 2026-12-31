@@ -2490,9 +2490,10 @@ export type AuthInitializer = (options?: { forceRefresh?: boolean }) => Promise<
  *
  * @param value The string to expand
  * @param context Where the value came from, for the log line when a variable is missing
+ * @param encode How to write an expanded value, for a string that has a syntax of its own
  * @returns The string with every placeholder replaced
  */
-function substituteEnvVars(value: string, context: string): string {
+function substituteEnvVars(value: string, context: string, encode = (expansion: string) => expansion): string {
   return value.replace(/\$\{([^}]+)}/g, (match, envVarName) => {
     // `in` would match `toString`, `constructor` and the rest of Object.prototype, which expand to
     // source text rather than to anything the user set
@@ -2502,7 +2503,7 @@ function substituteEnvVars(value: string, context: string): string {
     }
 
     log(`Replacing ${match} with environment value in ${context}`)
-    return process.env[envVarName]!
+    return encode(process.env[envVarName]!)
   })
 }
 
@@ -2515,10 +2516,10 @@ function substituteEnvVars(value: string, context: string): string {
  * first characters of what failed to parse - which, for an argument that is one placeholder holding
  * a secret, is the secret.
  *
- * Text that is JSON already is parsed first and expanded string by string, so a secret containing
- * `"` or `\` arrives as it is set instead of being read as JSON syntax. A placeholder outside a
- * string, such as one holding the whole document, only makes JSON once it is expanded, so that text
- * is expanded first.
+ * In text that is a JSON object already, every placeholder is inside a string, so its value is
+ * escaped for one: a secret containing `"` or `\` arrives as it is set instead of being read as JSON
+ * syntax. A placeholder outside a string, such as one holding the whole document, only makes JSON
+ * once it is expanded, so there the value goes in unescaped.
  *
  * @param raw The JSON text, before any expansion
  * @param context Where the value came from, for the log line when a variable is missing
@@ -2528,22 +2529,22 @@ function parseJsonWithEnvVars(raw: string, context: string): any {
   const hasPlaceholder = raw.includes('${')
 
   try {
-    if (hasPlaceholder && isJson(raw)) {
-      return JSON.parse(raw, (_key, value) => (typeof value === 'string' ? substituteEnvVars(value, context) : value))
-    }
-    return JSON.parse(hasPlaceholder ? substituteEnvVars(raw, context) : raw)
+    return JSON.parse(hasPlaceholder ? substituteEnvVars(raw, context, isJsonObject(raw) ? escapeForJsonString : undefined) : raw)
   } catch {
     throw new Error(`Could not parse the ${context} as JSON${hasPlaceholder ? ' after expanding its ${...} placeholders' : ''}`)
   }
 }
 
-function isJson(text: string): boolean {
+function isJsonObject(text: string): boolean {
   try {
-    JSON.parse(text)
-    return true
+    return typeof JSON.parse(text) === 'object'
   } catch {
     return false
   }
+}
+
+function escapeForJsonString(value: string): string {
+  return JSON.stringify(value).slice(1, -1)
 }
 
 /** The header shapes `fetch` accepts, plus the `Headers` the SDK actually hands over. */

@@ -286,6 +286,28 @@ describe('Feature: Command Line Arguments Parsing', () => {
     vi.unstubAllEnvs()
   })
 
+  it('Scenario: Expand a placeholder in a field name of the client information', async () => {
+    vi.stubEnv('MCP_TEST_FIELD', 'client_secret')
+
+    const result = await parseCommandLineArgs(
+      ['https://example.com/sse', '--static-oauth-client-info', '{"client_id":"c1","${MCP_TEST_FIELD}":"s3cr3t"}'],
+      'test usage',
+    )
+
+    expect(result.staticOAuthClientInfo).toEqual({ client_id: 'c1', client_secret: 's3cr3t' })
+    vi.unstubAllEnvs()
+  })
+
+  it('Scenario: Refuse a whole client information document placed inside quotes', async () => {
+    // It would otherwise become a string, and the sign-in would go ahead without a client_id
+    vi.stubEnv('MCP_TEST_CLIENT_INFO', '{"client_id":"c1"}')
+
+    await expect(
+      parseCommandLineArgs(['https://example.com/sse', '--static-oauth-client-info', '"${MCP_TEST_CLIENT_INFO}"'], 'test usage'),
+    ).rejects.toThrow('Could not parse the static OAuth client information')
+    vi.unstubAllEnvs()
+  })
+
   it('Scenario: Keep credentials for a metadata document client apart from registered ones', async () => {
     // Given the same server reached once by registration and once by metadata document
     const registered = await parseCommandLineArgs(['https://example.com/sse'], 'test usage')

@@ -677,6 +677,7 @@ npx mcp-remote https://example.remote/mcp \
 The credentials come from `--static-oauth-client-info`, which accepts inline JSON or `@path/to/file.json`.
 **`${ENV_VAR}` placeholders are expanded from the environment** in both forms, so the secret need not sit
 in a command line where every other process on the machine can read it. Nothing logs the expanded value.
+Set the variable to the plain secret: inside a JSON string, quotes and backslashes are escaped for you.
 
 The token endpoint, the scope and the RFC 8707 `resource` indicator are discovered and applied the same
 way as for every other flow, and `client_secret_basic` or `client_secret_post` is chosen from what the
