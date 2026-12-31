@@ -254,6 +254,38 @@ describe('Feature: Command Line Arguments Parsing', () => {
     vi.unstubAllEnvs()
   })
 
+  it('Scenario: Take a client secret that contains JSON syntax from the environment', async () => {
+    // Given secrets with a quote, and with a backslash that would start a valid JSON escape
+    vi.stubEnv('MCP_TEST_QUOTE', 'a"b')
+    vi.stubEnv('MCP_TEST_BACKSLASH', 'a\\nb')
+
+    for (const [name, secret] of [
+      ['MCP_TEST_QUOTE', 'a"b'],
+      ['MCP_TEST_BACKSLASH', 'a\\nb'],
+    ]) {
+      const result = await parseCommandLineArgs(
+        ['https://example.com/sse', '--static-oauth-client-info', `{"client_id":"c1","client_secret":"\${${name}}"}`],
+        'test usage',
+      )
+
+      // Then each one arrives as it is set
+      expect(result.staticOAuthClientInfo).toEqual({ client_id: 'c1', client_secret: secret })
+    }
+    vi.unstubAllEnvs()
+  })
+
+  it('Scenario: Take the whole client information document from the environment', async () => {
+    vi.stubEnv('MCP_TEST_CLIENT_INFO', '{"client_id":"c1","client_secret":"a\\"b"}')
+
+    const result = await parseCommandLineArgs(
+      ['https://example.com/sse', '--static-oauth-client-info', '${MCP_TEST_CLIENT_INFO}'],
+      'test usage',
+    )
+
+    expect(result.staticOAuthClientInfo).toEqual({ client_id: 'c1', client_secret: 'a"b' })
+    vi.unstubAllEnvs()
+  })
+
   it('Scenario: Keep credentials for a metadata document client apart from registered ones', async () => {
     // Given the same server reached once by registration and once by metadata document
     const registered = await parseCommandLineArgs(['https://example.com/sse'], 'test usage')
