@@ -6,6 +6,7 @@ import {
   SdkErrorCode,
   SdkHttpError,
   SSEClientTransport,
+  SseError,
   StreamableHTTPClientTransport,
   UnauthorizedError,
 } from '@modelcontextprotocol/client'
@@ -292,7 +293,11 @@ const NO_OAUTH_UNAUTHORIZED =
 
 /** Whether an error is the server refusing the request's credentials. */
 function isUnauthorizedResponse(error: unknown): boolean {
-  return error instanceof UnauthorizedError || (error instanceof SdkHttpError && error.status === 401)
+  return (
+    error instanceof UnauthorizedError ||
+    (error instanceof SdkHttpError && error.status === 401) ||
+    (error instanceof SseError && error.code === 401)
+  )
 }
 
 /**
