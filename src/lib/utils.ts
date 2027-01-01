@@ -57,6 +57,7 @@ import { fetchWithinOrigin } from './endpoint-policy'
 import {
   DEFAULT_HEADER_COMMAND_TIMEOUT_MS,
   parseHeaderLine,
+  setHeader,
   startHeaderCommand,
   withHeaderCommand,
   type HeaderCommand,
@@ -3395,20 +3396,6 @@ export function parseSecondsOption(args: string[], flag: string, { allowZero = f
 async function readTextFile(filePath: string): Promise<string> {
   const contents = await readFile(filePath, 'utf8')
   return contents.charCodeAt(0) === 0xfeff ? contents.slice(1) : contents
-}
-
-/**
- * Sets a header, replacing any earlier entry whose name differs only in case.
- *
- * Header names are case-insensitive: with both spellings kept, `fetch` sends the two values joined
- * into one, which for `Authorization` is a credential the server refuses.
- */
-function setHeader(headers: Record<string, string>, name: string, value: string): void {
-  const lower = name.toLowerCase()
-  for (const existing of Object.keys(headers)) {
-    if (existing !== name && existing.toLowerCase() === lower) delete headers[existing]
-  }
-  headers[name] = value
 }
 
 /**
