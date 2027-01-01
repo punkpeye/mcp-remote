@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import type { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { randomUUID } from 'node:crypto'
@@ -94,6 +95,19 @@ describe('a host that quits', () => {
     // The host quits the way the SDK's stdio client does: it closes stdin and waits for the process to exit
     await host.cleanup()
     host = null
+
+    expect(sessions.get(used[0])).toBe('ended')
+  }, 30_000)
+
+  it('ends the session when the proxy is stopped with SIGTERM', async () => {
+    host = await createMCPClient(url, ['--transport', 'http-only'])
+    await listTools(host.client)
+    const used = [...served]
+    expect(used).toHaveLength(1)
+
+    const exited = new Promise<void>((resolve) => (host!.client.onclose = resolve))
+    process.kill((host.client.transport as StdioClientTransport).pid!, 'SIGTERM')
+    await exited
 
     expect(sessions.get(used[0])).toBe('ended')
   }, 30_000)

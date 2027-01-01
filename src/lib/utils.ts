@@ -4089,19 +4089,19 @@ export function closeRemoteTransport(transport: Transport): Promise<void> {
  * @param cleanup Cleanup function to run on shutdown
  */
 export function setupSignalHandlers(cleanup: () => Promise<void>) {
-  process.on('SIGINT', async () => {
+  const shutDown = async () => {
     log('\nShutting down...')
     await cleanup()
     process.exit(0)
-  })
+  }
+
+  process.on('SIGINT', shutDown)
+  // What `docker stop`, systemd and a plain `kill` send, with stdin still open
+  process.on('SIGTERM', shutDown)
 
   // Keep the process alive
   process.stdin.resume()
-  process.stdin.on('end', async () => {
-    log('\nShutting down...')
-    await cleanup()
-    process.exit(0)
-  })
+  process.stdin.on('end', shutDown)
 }
 
 /**
