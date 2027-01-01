@@ -395,6 +395,7 @@ const pid = process.pid
 // Global debug flag
 let DEBUG = false
 let SILENT = false
+const pendingDebugLines: string[] = []
 
 // Helper function for timestamp formatting
 function getTimestamp(): string {
@@ -406,18 +407,31 @@ function getTimestamp(): string {
 export function debugLog(message: string, ...args: any[]) {
   if (!DEBUG) return
 
-  const serverUrlHash = global.currentServerUrlHash
-  if (!serverUrlHash) {
-    console.error('[DEBUG LOG ERROR] global.currentServerUrlHash is not set. Cannot write debug log.')
-    return
-  }
+  // Format with timestamp and PID
+  const formattedMessage = `[${getTimestamp()}][${pid}] ${message}`
 
+  // Log to console
+  console.error(formattedMessage, ...args)
+  appendDebugLine(formattedMessage, args)
+}
+
+/** For a line that can carry a credential: clients keep our stderr in their own logs, so it goes to the file alone. */
+function debugLogFileOnly(message: string, ...args: unknown[]) {
+  if (DEBUG) appendDebugLine(`[${getTimestamp()}][${pid}] ${message}`, args)
+}
+
+function appendDebugLine(formattedMessage: string, args: unknown[]) {
   try {
-    // Format with timestamp and PID
-    const formattedMessage = `[${getTimestamp()}][${pid}] ${message}`
+    const logMessage = `${formattedMessage} ${args.map((arg) => (typeof arg === 'object' ? JSON.stringify(arg) : String(arg))).join(' ')}\n`
+    pendingDebugLines.push(logMessage)
 
-    // Log to console
-    console.error(formattedMessage, ...args)
+    // The log filename depends on the hash calculated near the end of argument parsing.
+    const serverUrlHash = global.currentServerUrlHash
+    if (!serverUrlHash) return
+
+    const logContents = pendingDebugLines.join('')
+    // Drop the buffered lines even if creating or writing the log fails.
+    pendingDebugLines.length = 0
 
     // Ensure config directory exists
     const configDir = getConfigDir()
@@ -425,12 +439,11 @@ export function debugLog(message: string, ...args: any[]) {
 
     // Append to log file
     const logPath = path.join(configDir, `${serverUrlHash}_debug.log`)
-    const logMessage = `${formattedMessage} ${args.map((arg) => (typeof arg === 'object' ? JSON.stringify(arg) : String(arg))).join(' ')}\n`
 
     // Same 0600 the token store uses. What lands here is whatever a debug line was given, and some
     // of those carry a whole token response - so the copy in the log has to be as private as the
     // copy in `tokens.json`, not world-readable beside it.
-    fs.appendFileSync(logPath, logMessage, { encoding: 'utf8', mode: 0o600 })
+    fs.appendFileSync(logPath, logContents, { encoding: 'utf8', mode: 0o600 })
   } catch (error) {
     // Fallback to console if file logging fails
     console.error(`[DEBUG LOG ERROR] ${error}`)
@@ -3481,59 +3494,56 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     process.exit(0)
   }
 
-  // Process headers
-  const headers: Record<string, string> = {}
-  let headerCommand: string | undefined
+  // Take header values out before checking logging flags, since a value can look like a flag.
+  const headerOptions: Array<{ option: string; value: string }> = []
   let i = 0
   while (i < args.length) {
-    // Taken out of `args` like `--header`, because its value is a shell command that can contain
-    // anything - including text that looks like one of the flags read below.
-    if (args[i] === '--header-command' && i < args.length - 1) {
-      if (headerCommand !== undefined) throw new Error('--header-command can be given only once')
-      headerCommand = args[i + 1]
+    const option = args[i]
+    if ((option === '--header-command' || option === '--header' || option === '--header-file') && i < args.length - 1) {
+      headerOptions.push({ option, value: args[i + 1] })
       args.splice(i, 2)
-      continue
+    } else {
+      i++
     }
-    if (args[i] === '--header' && i < args.length - 1) {
-      const value = args[i + 1]
-      const parsed = parseHeaderLine(value)
-      // Never the argument itself: a header that failed to parse is usually one whose value
-      // contains something unexpected, and the value is a credential more often than not.
-      if (parsed) setHeader(headers, parsed.name, parsed.value)
-      else log('Warning: ignoring a --header argument that is not in Name:Value form')
-      args.splice(i, 2)
-      // Do not increment i, as the array has shifted
-      continue
-    }
-    if (args[i] === '--header-file' && i < args.length - 1) {
-      for (const [name, value] of Object.entries(await readHeaderFile(args[i + 1]))) {
-        setHeader(headers, name, value)
-      }
-      args.splice(i, 2)
-      continue
-    }
-    i++
   }
 
-  await loadInstructionsFile(args, log)
+  const debug = args.includes('--debug')
+  const silent = args.includes('--silent')
+  if (debug) DEBUG = true
+  if (silent) SILENT = true
+  if (debug) log('Debug mode enabled - detailed logs will be written to ~/.mcp-auth/')
+  if (silent) log('Silent mode enabled - stderr output will be suppressed, except when --debug is also enabled')
+
+  // Process headers in argument order to preserve precedence and error order.
+  const headers: Record<string, string> = {}
+  let headerCommand: string | undefined
+  try {
+    for (const { option, value } of headerOptions) {
+      if (option === '--header-command') {
+        if (headerCommand !== undefined) throw new Error('--header-command can be given only once')
+        headerCommand = value
+      } else if (option === '--header') {
+        const parsed = parseHeaderLine(value)
+        // Never the argument itself: a header that failed to parse is usually one whose value
+        // contains something unexpected, and the value is a credential more often than not.
+        if (parsed) setHeader(headers, parsed.name, parsed.value)
+        else log('Warning: ignoring a --header argument that is not in Name:Value form')
+      } else {
+        for (const [name, headerValue] of Object.entries(await readHeaderFile(value))) {
+          setHeader(headers, name, headerValue)
+        }
+      }
+    }
+    await loadInstructionsFile(args, log)
+  } catch (error) {
+    // `--silent` hides progress, not the reason these options stop the start.
+    SILENT = false
+    throw error
+  }
 
   const serverUrl = args[0]
   const specifiedPort = args[1] ? parseInt(args[1]) : undefined
   const allowHttp = args.includes('--allow-http')
-
-  // Check for debug flag
-  const debug = args.includes('--debug')
-  if (debug) {
-    DEBUG = true
-    log('Debug mode enabled - detailed logs will be written to ~/.mcp-auth/')
-  }
-
-  // Check for silent flag
-  const silent = args.includes('--silent')
-  if (silent) {
-    SILENT = true
-    log('Silent mode enabled - stderr output will be suppressed, except when --debug is also enabled')
-  }
 
   // Network tuning. These land on the global undici dispatcher, which both our own `fetch` and the
   // SDK's `globalThis.fetch` resolve through - the slot is keyed by a registered symbol, so the two
@@ -3951,7 +3961,7 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
   // run, and `headers` is part of the hash that keys the credential cache and the callback port.
   if (headerCommand !== undefined) {
     const timeoutMs = parseSecondsOption(args, '--header-command-timeout') ?? DEFAULT_HEADER_COMMAND_TIMEOUT_MS
-    HEADER_COMMAND = await startHeaderCommand(headerCommand, { timeoutMs, serverUrl, warn: log, debug: debugLog })
+    HEADER_COMMAND = await startHeaderCommand(headerCommand, { timeoutMs, serverUrl, warn: log, debug: debugLogFileOnly })
     // Names only, as for the fixed headers above
     log(`Using headers from --header-command: ${Object.keys(HEADER_COMMAND.headers()).join(', ')}`)
   } else {
