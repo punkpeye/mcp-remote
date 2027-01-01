@@ -296,7 +296,9 @@ function isUnauthorizedResponse(error: unknown): boolean {
   return (
     error instanceof UnauthorizedError ||
     (error instanceof SdkHttpError && error.status === 401) ||
-    (error instanceof SseError && error.code === 401)
+    (error instanceof SseError && error.code === 401) ||
+    // A POST refused over SSE is a plain Error with the status only in its message, so that has to do
+    (error instanceof Error && error.message.startsWith('Error POSTing to endpoint (HTTP 401)'))
   )
 }
 
