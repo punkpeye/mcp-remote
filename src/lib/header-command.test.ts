@@ -26,6 +26,13 @@ describe('Feature: Reading the headers a command printed', () => {
     expect(parseHeaderCommandOutput('{"Authorization":"Bearer abc"}')).toEqual({ Authorization: 'Bearer abc' })
   })
 
+  it('Scenario: A later header replaces an earlier one regardless of case, in either form', () => {
+    expect(parseHeaderCommandOutput('authorization: Bearer old\nAuthorization: Bearer new')).toEqual({ Authorization: 'Bearer new' })
+    expect(parseHeaderCommandOutput('{"authorization":"Bearer old","Authorization":"Bearer new"}')).toEqual({
+      Authorization: 'Bearer new',
+    })
+  })
+
   it('Scenario: A JSON value that is not a string is refused, naming only the header', () => {
     expect(() => parseHeaderCommandOutput('{"Authorization":42}')).toThrow(/'Authorization'/)
   })

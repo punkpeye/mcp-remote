@@ -25,6 +25,20 @@ export function parseHeaderLine(line: string): { name: string; value: string } |
 }
 
 /**
+ * Sets a header, replacing any earlier entry whose name differs only in case.
+ *
+ * Header names are case-insensitive: with both spellings kept, `fetch` sends the two values joined
+ * into one, which for `Authorization` is a credential the server refuses.
+ */
+export function setHeader(headers: Record<string, string>, name: string, value: string): void {
+  const lower = name.toLowerCase()
+  for (const existing of Object.keys(headers)) {
+    if (existing !== name && existing.toLowerCase() === lower) delete headers[existing]
+  }
+  headers[name] = value
+}
+
+/**
  * Reads the headers a command printed: a JSON object of string values, or one `Name: value` per
  * line with `#` starting a comment - the same lines `--header-file` accepts.
  *
@@ -48,7 +62,7 @@ export function parseHeaderCommandOutput(output: string, warn: Logger = () => {}
     for (const [name, value] of Object.entries(parsed)) {
       if (typeof value !== 'string') throw new Error(`--header-command printed a non-string value for header '${name}'`)
       if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error('--header-command printed a header name that is not valid')
-      headers[name] = value
+      setHeader(headers, name, value)
     }
   } else {
     trimmed.split(/\r?\n/).forEach((line, index) => {
@@ -59,7 +73,7 @@ export function parseHeaderCommandOutput(output: string, warn: Logger = () => {}
         warn(`Warning: ignoring line ${index + 1} of the --header-command output, which is not in Name:Value form`)
         return
       }
-      headers[parsed.name] = parsed.value
+      setHeader(headers, parsed.name, parsed.value)
     })
   }
 

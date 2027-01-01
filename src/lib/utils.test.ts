@@ -443,6 +443,33 @@ describe('Feature: Command Line Arguments Parsing', () => {
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
+  it('Scenario: Later headers replace earlier ones regardless of case', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-remote-headers-'))
+    const file = path.join(dir, 'headers.txt')
+    fs.writeFileSync(file, ['authorization: Bearer a', 'X-Tenant: from-file', 'x-api-key: first', 'X-Api-Key: second'].join('\n'))
+
+    try {
+      const args = [
+        'https://example.remote/server',
+        '--header',
+        'x-tenant: from-flag',
+        '--header-file',
+        file,
+        '--header',
+        'Authorization: Bearer b',
+      ]
+      const result = await parseCommandLineArgs(args, 'usage')
+
+      expect(result.headers).toEqual({
+        Authorization: 'Bearer b',
+        'X-Tenant': 'from-file',
+        'X-Api-Key': 'second',
+      })
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('Scenario: Read files saved with a UTF-8 byte order mark', async () => {
     // Given files as Windows PowerShell 5.1 writes them with `-Encoding UTF8` or `Out-File`
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-remote-bom-'))
