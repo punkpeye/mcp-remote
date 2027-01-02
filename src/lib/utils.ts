@@ -2068,6 +2068,12 @@ export function mcpProxy({
     // subscribe it undoes. Answers go straight through: the server may need one before it goes on
     if (sessionStateReplay && message.method !== undefined) await sessionStateReplay
 
+    // The client may have cancelled this while it waited, here or for a sign-in. Sending it would still run it
+    if (cancelledRequests.has(message)) {
+      messageTransformer.release(message.id!, message)
+      return
+    }
+
     const awaitsAnswer = message.method !== undefined && message.id !== undefined && message.id !== null
     if (awaitsAnswer) pendingRequests.set(message.id!, message)
 
@@ -2201,8 +2207,7 @@ export function mcpProxy({
       } catch (retryError) {
         if (awaitsAnswer) pendingRequests.delete(message.id!)
         onServerError(retryError as Error)
-        if (cancelledRequests.has(message)) messageTransformer.release(message.id!, message)
-        else replyWithError(message, retryError as Error)
+        replyWithError(message, retryError as Error)
       }
     }
   }
@@ -2297,6 +2302,8 @@ export function mcpProxy({
     }
     // Answered here rather than by the server, so the transformer's hold is released here too
     messageTransformer.release(message.id, message)
+    // The client expects no answer to a request it has cancelled
+    if (cancelledRequests.has(message)) return
     transportToClient
       .send({
         jsonrpc: '2.0',
