@@ -97,6 +97,8 @@ class FakeOAuthServer {
     if (url === serverUrl) {
       if (request.method !== 'POST') return new Response(null, { status: 405 })
       const message = (await request.json()) as { id?: number; method: string }
+      // Accepted without a token, so that only a request can start a sign-in
+      if (message.id === undefined) return new Response(null, { status: 202 })
       const bearer = request.headers.get('authorization')?.replace(/^Bearer /, '')
       if (!bearer || !this.validAccessTokens.has(bearer)) {
         return new Response(JSON.stringify({ error: 'invalid_token' }), {
@@ -107,7 +109,6 @@ class FakeOAuthServer {
           },
         })
       }
-      if (message.id === undefined) return new Response(null, { status: 202 })
       return json(200, { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'ok' }] } })
     }
     return new Response(null, { status: 404 })
@@ -250,5 +251,39 @@ describe('Feature: A 401 on a mid-session request', () => {
       expect.objectContaining({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'ok' }] } }),
     )
     expect(server.browserResult).toEqual({ callbackStatus: 200 })
+  })
+
+  /** Sends a request whose sign-in the client does not wait for: it cancels it while the browser is open. */
+  const cancelWhileSigningIn = async () => {
+    server.endSessions()
+    const signIn = browser.follow.getMockImplementation()!
+    browser.follow.mockImplementation(async (url: string) => {
+      clientTransport.onmessage!({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 3 } } as never)
+      await signIn(url)
+    })
+    const finishAuth = vi.spyOn(transport, 'finishAuth')
+    clientTransport.onmessage!({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'echo', arguments: {} } } as never)
+    return await vi.waitUntil(() => finishAuth.mock.settledResults.find(({ type }) => type !== 'incomplete'), { timeout: 5000 })
+  }
+
+  it('Scenario: a request cancelled during the sign-in is not sent after it', async () => {
+    const send = vi.spyOn(transport, 'send')
+
+    // When the user signs in after the client has cancelled the request
+    expect(await cancelWhileSigningIn()).toMatchObject({ type: 'fulfilled' })
+
+    // Then it went out only once, before the sign-in
+    expect(send.mock.calls.filter(([message]) => (message as { id?: number }).id === 3)).toHaveLength(1)
+  })
+
+  it('Scenario: a request cancelled during a sign-in that fails is not answered', async () => {
+    // Given an authorization server that refuses the code the browser brings back
+    vi.spyOn(server.codes, 'get').mockReturnValue(undefined)
+
+    // When the sign-in fails after the client has cancelled the request
+    expect(await cancelWhileSigningIn()).toMatchObject({ type: 'rejected' })
+
+    // Then the client hears nothing about it
+    expect(sendToClient).not.toHaveBeenCalled()
   })
 })
