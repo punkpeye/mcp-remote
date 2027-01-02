@@ -4100,19 +4100,25 @@ export function closeRemoteTransport(transport: Transport): Promise<void> {
  * @param cleanup Cleanup function to run on shutdown
  */
 export function setupSignalHandlers(cleanup: () => Promise<void>) {
-  process.on('SIGINT', async () => {
+  const shutDown = async () => {
     log('\nShutting down...')
     await cleanup()
     process.exit(0)
-  })
+  }
+
+  // The terminal our stderr goes to can close before we exit. Without a listener, logging to it then
+  // ends the process with an uncaught error, before the session is ended.
+  process.stderr.on('error', () => {})
+
+  process.on('SIGINT', shutDown)
+  // What `docker stop`, systemd and a plain `kill` send, with stdin still open
+  process.on('SIGTERM', shutDown)
+  // What closing a terminal sends to a host running in it and to the host's children, such as this process
+  process.on('SIGHUP', shutDown)
 
   // Keep the process alive
   process.stdin.resume()
-  process.stdin.on('end', async () => {
-    log('\nShutting down...')
-    await cleanup()
-    process.exit(0)
-  })
+  process.stdin.on('end', shutDown)
 }
 
 /**

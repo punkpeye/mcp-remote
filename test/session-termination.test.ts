@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import type { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { randomUUID } from 'node:crypto'
@@ -97,4 +98,21 @@ describe('a host that quits', () => {
 
     expect(sessions.get(used[0])).toBe('ended')
   }, 30_000)
+
+  it.each(['SIGTERM', 'SIGHUP'] as const)(
+    'ends the session when the proxy is stopped with %s',
+    async (signal) => {
+      host = await createMCPClient(url, ['--transport', 'http-only'])
+      await listTools(host.client)
+      const used = [...served]
+      expect(used).toHaveLength(1)
+
+      const exited = new Promise<void>((resolve) => (host!.client.onclose = resolve))
+      process.kill((host.client.transport as StdioClientTransport).pid!, signal)
+      await exited
+
+      expect(sessions.get(used[0])).toBe('ended')
+    },
+    30_000,
+  )
 })
