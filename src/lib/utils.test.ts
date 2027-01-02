@@ -1071,17 +1071,135 @@ describe('Feature: Command Line Arguments Parsing', () => {
     consoleSpy.mockRestore()
   })
 
-  it('Scenario: Suppresses LOG when using --silent', async () => {
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const args = ['https://example.com/sse', '--auth-timeout', '45', '--silent']
-    const usage = 'test usage'
+  describe('Startup logging', () => {
+    let configDir: string
 
-    const result = await parseCommandLineArgs(args, usage)
+    beforeEach(() => {
+      vi.resetModules()
+      configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-remote-logging-'))
+      vi.stubEnv('MCP_REMOTE_CONFIG_DIR', configDir)
+      vi.stubGlobal('currentServerUrlHash', undefined)
+    })
 
-    expect(result.authTimeoutMs).toBe(45000)
-    expect(consoleSpy).not.toHaveBeenCalled()
+    afterEach(() => {
+      vi.restoreAllMocks()
+      vi.doUnmock('./header-command')
+      vi.resetModules()
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      fs.rmSync(configDir, { recursive: true, force: true })
+    })
 
-    consoleSpy.mockRestore()
+    const startupArgs = () => {
+      const headerFile = path.join(configDir, 'headers.txt')
+      const instructionsFile = path.join(configDir, 'instructions.md')
+      fs.writeFileSync(headerFile, 'bad line\nX-Tenant: acme\n')
+      fs.writeFileSync(instructionsFile, 'Local guidance\n')
+      return ['https://example.com/sse', '--header', 'bad argument', '--header-file', headerFile, '--instructions-file', instructionsFile]
+    }
+
+    it('Scenario: Suppresses LOG when using --silent', async () => {
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+      const result = await parseArgs(['https://example.com/sse', '--auth-timeout', '45', '--silent'], 'test usage')
+
+      expect(result.authTimeoutMs).toBe(45000)
+      expect(consoleSpy).not.toHaveBeenCalled()
+    })
+
+    it('Scenario: Suppresses header and instructions logs when using --silent', async () => {
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+      await parseArgs([...startupArgs(), '--silent'], 'test usage')
+
+      expect(consoleSpy).not.toHaveBeenCalled()
+    })
+
+    it('Scenario: Still logs why an unreadable file stops the start when using --silent', async () => {
+      const missing = path.join(configDir, 'missing')
+      for (const option of ['--header-file', '--instructions-file']) {
+        vi.resetModules()
+        const { log, parseCommandLineArgs: parseArgs } = await import('./utils')
+        const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+        await expect(parseArgs(['https://example.com/sse', option, missing, '--silent'], 'test usage')).rejects.toThrow(missing)
+        log('Fatal error:')
+
+        expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Fatal error:'))
+        consoleSpy.mockRestore()
+      }
+    })
+
+    it('Scenario: Keeps early startup logs in order when using --debug and --silent', async () => {
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+      await parseArgs([...startupArgs(), '--debug', '--silent'], 'test usage')
+
+      const messages = [
+        'Debug mode enabled',
+        'Silent mode enabled',
+        'Warning: ignoring a --header argument',
+        'Warning: ignoring line 1 of ',
+        'Loaded 1 header(s) from ',
+        'Loaded instructions from ',
+        'Using custom headers: X-Tenant',
+        'Starting mcp-remote',
+      ].map((message) => expect.stringContaining(message))
+      const stderr = consoleSpy.mock.calls.map((args) => args.join(' '))
+      const debugPath = path.join(getConfigDir(), `${global.currentServerUrlHash}_debug.log`)
+      const debugLog = fs.readFileSync(debugPath, 'utf8')
+
+      expect(stderr.join('\n')).not.toContain('DEBUG LOG ERROR')
+      expect(stderr.slice(0, messages.length)).toEqual(messages)
+      expect(debugLog.split('\n').slice(0, messages.length)).toEqual(messages)
+    })
+
+    it('Scenario: Keeps the stderr of --header-command in the debug log file only', async () => {
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const script = path.join(configDir, 'headers.cjs')
+      fs.writeFileSync(script, "console.error('token trace'); console.log('X-Tenant: acme')")
+
+      await parseArgs(['https://example.com/sse', '--debug', '--header-command', `"${process.execPath}" "${script}"`], 'test usage')
+
+      const debugPath = path.join(getConfigDir(), `${global.currentServerUrlHash}_debug.log`)
+      expect(fs.readFileSync(debugPath, 'utf8')).toContain('token trace')
+      expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain('token trace')
+    })
+
+    it('Scenario: Keeps the stderr of a --header-command that stops the start in the debug log file', async () => {
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const script = path.join(configDir, 'headers.cjs')
+      fs.writeFileSync(script, "console.error('permission denied'); process.exitCode = 3")
+
+      await expect(
+        parseArgs(['https://example.com/sse', '--debug', '--header-command', `"${process.execPath}" "${script}"`], 'test usage'),
+      ).rejects.toThrow('--header-command exited with code 3')
+
+      const debugPath = path.join(getConfigDir(), `${global.currentServerUrlHash}_debug.log`)
+      expect(fs.readFileSync(debugPath, 'utf8')).toContain('permission denied')
+      expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain('permission denied')
+    })
+
+    it('Scenario: Treats --silent as a value for --header-command and --header', async () => {
+      const startHeaderCommand = vi.fn(async () => ({ headers: () => ({ 'X-Tenant': 'acme' }) }))
+      vi.doMock('./header-command', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('./header-command')>()),
+        startHeaderCommand,
+      }))
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+      await parseArgs(['https://example.com/sse', '--header-command', '--silent', '--header', '--silent'], 'test usage')
+
+      expect(startHeaderCommand).toHaveBeenCalledWith('--silent', expect.any(Object))
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Warning: ignoring a --header argument'))
+      expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Using headers from --header-command: X-Tenant'))
+    })
   })
 })
 
