@@ -99,16 +99,20 @@ describe('a host that quits', () => {
     expect(sessions.get(used[0])).toBe('ended')
   }, 30_000)
 
-  it('ends the session when the proxy is stopped with SIGTERM', async () => {
-    host = await createMCPClient(url, ['--transport', 'http-only'])
-    await listTools(host.client)
-    const used = [...served]
-    expect(used).toHaveLength(1)
+  it.each(['SIGTERM', 'SIGHUP'] as const)(
+    'ends the session when the proxy is stopped with %s',
+    async (signal) => {
+      host = await createMCPClient(url, ['--transport', 'http-only'])
+      await listTools(host.client)
+      const used = [...served]
+      expect(used).toHaveLength(1)
 
-    const exited = new Promise<void>((resolve) => (host!.client.onclose = resolve))
-    process.kill((host.client.transport as StdioClientTransport).pid!, 'SIGTERM')
-    await exited
+      const exited = new Promise<void>((resolve) => (host!.client.onclose = resolve))
+      process.kill((host.client.transport as StdioClientTransport).pid!, signal)
+      await exited
 
-    expect(sessions.get(used[0])).toBe('ended')
-  }, 30_000)
+      expect(sessions.get(used[0])).toBe('ended')
+    },
+    30_000,
+  )
 })
