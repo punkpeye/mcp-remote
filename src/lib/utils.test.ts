@@ -1170,6 +1170,21 @@ describe('Feature: Command Line Arguments Parsing', () => {
       expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain('token trace')
     })
 
+    it('Scenario: Keeps the stderr of a --header-command that stops the start in the debug log file', async () => {
+      const { parseCommandLineArgs: parseArgs } = await import('./utils')
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const script = path.join(configDir, 'headers.cjs')
+      fs.writeFileSync(script, "console.error('permission denied'); process.exitCode = 3")
+
+      await expect(
+        parseArgs(['https://example.com/sse', '--debug', '--header-command', `"${process.execPath}" "${script}"`], 'test usage'),
+      ).rejects.toThrow('--header-command exited with code 3')
+
+      const debugPath = path.join(getConfigDir(), `${global.currentServerUrlHash}_debug.log`)
+      expect(fs.readFileSync(debugPath, 'utf8')).toContain('permission denied')
+      expect(JSON.stringify(consoleSpy.mock.calls)).not.toContain('permission denied')
+    })
+
     it('Scenario: Treats --silent as a value for --header-command and --header', async () => {
       const startHeaderCommand = vi.fn(async () => ({ headers: () => ({ 'X-Tenant': 'acme' }) }))
       vi.doMock('./header-command', async (importOriginal) => ({

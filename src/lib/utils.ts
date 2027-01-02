@@ -3944,6 +3944,23 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
     headers[key] = substituteEnvVars(value, `header '${key}'`)
   }
 
+  // Calculate hash with all parsed parameters for cache isolation
+  const serverUrlHash = getServerUrlHash(
+    serverUrl,
+    authorizeResource,
+    headers,
+    authorizeParams,
+    clientMetadataUrl,
+    tokenEndpoint,
+    authorizationServer,
+  )
+
+  // Set server hash globally for debug logging. Set before `--header-command` runs: its stderr goes to
+  // the log file alone, and a failure ends the start before anything later could write it there.
+  global.currentServerUrlHash = serverUrlHash
+
+  debugLog(`Starting mcp-remote with server URL: ${serverUrl}`)
+
   // Before the command runs, so a configuration that cannot work does not get as far as running it
   const negotiate = args.includes('--negotiate')
   if (negotiate && headerCommand !== undefined) {
@@ -3973,22 +3990,6 @@ export async function parseCommandLineArgs(args: string[], usage: string) {
   // never wanted it.
   NEGOTIATE = negotiate ? await loadKerberosTokenSource({ spn: negotiateSpn }) : undefined
   if (negotiate) log(`Answering a Negotiate challenge with a Kerberos ticket for ${negotiateSpn ?? servicePrincipalName(serverUrl)}`)
-
-  // Calculate hash with all parsed parameters for cache isolation
-  const serverUrlHash = getServerUrlHash(
-    serverUrl,
-    authorizeResource,
-    headers,
-    authorizeParams,
-    clientMetadataUrl,
-    tokenEndpoint,
-    authorizationServer,
-  )
-
-  // Set server hash globally for debug logging
-  global.currentServerUrlHash = serverUrlHash
-
-  debugLog(`Starting mcp-remote with server URL: ${serverUrl}`)
 
   const defaultPort = calculateDefaultPort(serverUrlHash)
 
